@@ -297,7 +297,7 @@ check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1
 mkdir -p "$tmp/hangbin" "$tmp/net-state"
 cat > "$tmp/sleepy-tool" <<'EOF'
 #!/bin/sh
-sleep 30 &
+sleep 30 </dev/null >/dev/null 2>&1 &
 echo $! >> "$LSW_TEST_LOG.hang.pids"
 wait
 EOF

@@ -734,36 +734,137 @@ out:
 	return ret;
 }
 
+#define RECORD_MAX 16384
+
+enum record_status {
+	RECORD_MISSING,
+	RECORD_VALID,
+	RECORD_INVALID,
+};
+
+static int record_parse(const char *text, size_t size, struct dns_record *record)
+{
+	const char *p = text, *end = text + size;
+	unsigned seen = 0;
+
+	memset(record, 0, sizeof(*record));
+	if (!size || text[size - 1] != '\n')
+		return 0;
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		size_t len;
+
+		if (!nl)
+			return 0;
+		len = (size_t)(nl - p);
+		if (!len)
+			return 0;
+		if (len > 10 && !memcmp(p, "mechanism=", 10)) {
+			const char *value = p + 10;
+			size_t vlen = len - 10;
+
+			if (seen & 1)
+				return 0;
+			seen |= 1;
+			if (!((vlen == 4 && !memcmp(value, "none", 4)) ||
+			      (vlen == 10 && !memcmp(value, "resolvectl", 10)) ||
+			      (vlen == 10 && !memcmp(value, "resolvconf", 10)) ||
+			      (vlen == 11 && !memcmp(value, "resolv.conf", 11))))
+				return 0;
+			snprintf(record->mechanism, sizeof(record->mechanism), "%.*s", (int)vlen,
+			         value);
+		} else if (len >= 8 && !memcmp(p, "applied=", 8)) {
+			if (seen & 2)
+				return 0;
+			seen |= 2;
+			if (len != 9 || (p[8] != '0' && p[8] != '1'))
+				return 0;
+			record->applied = p[8] - '0';
+		} else if (len >= 8 && !memcmp(p, "servers=", 8)) {
+			size_t vlen = len - 8, max = sizeof(record->servers) - 1;
+
+			if (seen & 4)
+				return 0;
+			seen |= 4;
+			snprintf(record->servers, sizeof(record->servers), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 8);
+		} else if (len >= 7 && !memcmp(p, "search=", 7)) {
+			size_t vlen = len - 7, max = sizeof(record->search) - 1;
+
+			if (seen & 8)
+				return 0;
+			seen |= 8;
+			snprintf(record->search, sizeof(record->search), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 7);
+		} else if (len >= 7 && !memcmp(p, "reason=", 7)) {
+			size_t vlen = len - 7, max = sizeof(record->reason) - 1;
+
+			if (seen & 16)
+				return 0;
+			seen |= 16;
+			snprintf(record->reason, sizeof(record->reason), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 7);
+		} else {
+			return 0;
+		}
+		p = nl + 1;
+	}
+	return seen == 31;
+}
+
+/* A record is read only from a small regular file of its owner that others cannot write, and
+ * without following a symbolic link or blocking on a FIFO: the state directory is under a path
+ * a user controls, while the boot cleanup reads it as root. */
+static int record_read_at(int dirfd, const char *name, uid_t owner, struct dns_record *record)
+{
+	char *text = NULL;
+	struct stat st;
+	size_t done = 0;
+	ssize_t got;
+	int fd, ret = RECORD_INVALID;
+
+	memset(record, 0, sizeof(*record));
+	fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd == -1)
+		return errno == ENOENT ? RECORD_MISSING : RECORD_INVALID;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+	    st.st_size > RECORD_MAX || st.st_uid != owner || (st.st_mode & 0022)) {
+		close(fd);
+		return RECORD_INVALID;
+	}
+	if (!(text = malloc((size_t)st.st_size + 1))) {
+		close(fd);
+		return RECORD_INVALID;
+	}
+	while (done < (size_t)st.st_size) {
+		got = read(fd, text + done, (size_t)st.st_size - done);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		done += (size_t)got;
+	}
+	close(fd);
+	if (done == (size_t)st.st_size && record_parse(text, done, record))
+		ret = RECORD_VALID;
+	free(text);
+	return ret;
+}
+
 static int record_read(const char *state, const char *iface, struct dns_record *record)
 {
-	char path[PATH_MAX], line[4096];
-	FILE *file;
+	char name[IF_NAMESIZE + 4];
+	int dirfd, ret;
 
 	memset(record, 0, sizeof(*record));
 	if (!state[0])
 		return 0;
-	record_path(state, iface, path, sizeof(path));
-	if (!(file = fopen(path, "re")))
+	if ((dirfd = open(state, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
 		return 0;
-	while (fgets(line, sizeof(line), file)) {
-		line[strcspn(line, "\n")] = 0;
-		if (!strncmp(line, "mechanism=", 10))
-			snprintf(record->mechanism, sizeof(record->mechanism), "%.*s",
-			         (int)sizeof(record->mechanism) - 1, line + 10);
-		else if (!strncmp(line, "applied=", 8))
-			record->applied = atoi(line + 8);
-		else if (!strncmp(line, "servers=", 8))
-			snprintf(record->servers, sizeof(record->servers), "%.*s",
-			         (int)sizeof(record->servers) - 1, line + 8);
-		else if (!strncmp(line, "search=", 7))
-			snprintf(record->search, sizeof(record->search), "%.*s",
-			         (int)sizeof(record->search) - 1, line + 7);
-		else if (!strncmp(line, "reason=", 7))
-			snprintf(record->reason, sizeof(record->reason), "%.*s",
-			         (int)sizeof(record->reason) - 1, line + 7);
-	}
-	fclose(file);
-	return record->mechanism[0] != 0;
+	snprintf(name, sizeof(name), "if-%s", iface);
+	ret = record_read_at(dirfd, name, geteuid(), record);
+	close(dirfd);
+	return ret == RECORD_VALID;
 }
 
 static void record_delete(const char *state, const char *iface)
@@ -1187,6 +1288,11 @@ nomem:
 	return ENOMEM;
 }
 
+#define FILE_MAX (1 << 22)
+
+/* Reads a small regular file without blocking on a FIFO or following an endless stream; a
+ * symbolic link is followed here only to learn whether it holds a block of ours, and
+ * direct_recompute() refuses to write through one. */
 static int read_file(const char *path, char **data, size_t *size)
 {
 	struct stat st;
@@ -1194,17 +1300,17 @@ static int read_file(const char *path, char **data, size_t *size)
 	ssize_t got = 0;
 	int fd, ret = 0;
 
-	if ((fd = open(path, O_RDONLY | O_CLOEXEC)) == -1)
+	if ((fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)) == -1)
 		return errno;
 	if (fstat(fd, &st)) {
 		ret = errno;
 		goto out;
 	}
 	if (!S_ISREG(st.st_mode)) {
-		ret = EINVAL;
+		ret = ENOTSUP;
 		goto out;
 	}
-	if (st.st_size > (1 << 22)) {
+	if (st.st_size < 0 || st.st_size > FILE_MAX) {
 		ret = EFBIG;
 		goto out;
 	}
@@ -1212,9 +1318,14 @@ static int read_file(const char *path, char **data, size_t *size)
 		ret = ENOMEM;
 		goto out;
 	}
-	while (done < (size_t)st.st_size &&
-	       (got = read(fd, *data + done, (size_t)st.st_size - done)) > 0)
+	while (done < (size_t)st.st_size) {
+		got = read(fd, *data + done, (size_t)st.st_size - done);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
 		done += (size_t)got;
+	}
 	if (got < 0) {
 		ret = errno;
 		free(*data);
@@ -1270,41 +1381,54 @@ static char *strip_block(const char *text, size_t size, size_t *out_size)
 	return out;
 }
 
-/* Whether the file has a line of the marked block.  It is only ever changed through
- * direct_recompute(), which proves that the block is one of ours; this is for the decisions
- * that come before that, where a file with nothing of ours must not count as an error. */
-static int block_present(const char *path)
+/* Finds the begin marker of the block, if any.  The file must be a regular, bounded one; an
+ * error is returned for a directory, FIFO, device or oversized file rather than read. */
+static int block_check(const char *path, int *found)
 {
 	char *text = NULL;
 	size_t size = 0, i = 0;
-	int found = 0;
+	int ret;
 
-	if (read_file(path, &text, &size))
-		return 0;
-	while (i < size && !found) {
+	*found = 0;
+	if ((ret = read_file(path, &text, &size)))
+		return ret;
+	while (i < size && !*found) {
 		size_t start = i;
 
 		while (i < size && text[i] != '\n')
 			i++;
 		if (dns_mark(text + start, i - start) == DNS_BLOCK_BEGIN)
-			found = 1;
+			*found = 1;
 		if (i < size)
 			i++;
 	}
 	free(text);
+	return 0;
+}
+
+/* Whether the file has a line of the marked block.  It is only ever changed through
+ * direct_recompute(), which proves that the block is one of ours; this is for the decisions
+ * that come before that, where a file with nothing of ours must not count as an error. */
+static int block_present(const char *path)
+{
+	int found = 0;
+
+	block_check(path, &found);
 	return found;
 }
 
-static void directory_of(const char *path, char *out, size_t size)
+static void split_path(const char *path, char *dir, size_t dir_size, char *base, size_t base_size)
 {
 	char copy[PATH_MAX], *slash;
 
-	snprintf(copy, sizeof(copy), "%s", path);
+	snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, path);
 	if ((slash = strrchr(copy, '/'))) {
 		*slash = 0;
-		snprintf(out, size, "%s", *copy ? copy : "/");
+		snprintf(dir, dir_size, "%.*s", (int)dir_size - 1, *copy ? copy : "/");
+		snprintf(base, base_size, "%.*s", (int)base_size - 1, slash + 1);
 	} else {
-		snprintf(out, size, ".");
+		snprintf(dir, dir_size, ".");
+		snprintf(base, base_size, "%.*s", (int)base_size - 1, copy);
 	}
 }
 
@@ -1325,29 +1449,29 @@ static int state_lock(const char *state, int *fd)
 	return 0;
 }
 
-static int write_atomic(const char *path, const struct stat *st, const char *data, size_t size,
-                        char *note, size_t nnote)
+static int write_atomic_at(int dirfd, const char *dir, const char *base, const struct stat *st,
+                           const char *data, size_t size, char *note, size_t nnote)
 {
-	char dir[PATH_MAX], base[NAME_MAX + 1], *temp, *slash, copy[PATH_MAX];
+	char temp[NAME_MAX + 64];
 	size_t done = 0;
 	ssize_t written;
-	int fd, ret = 0;
+	unsigned int attempt;
+	int fd = -1, ret = 0;
 
-	snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, path);
-	if ((slash = strrchr(copy, '/'))) {
-		*slash = 0;
-		snprintf(dir, sizeof(dir), "%.*s", (int)sizeof(dir) - 1, *copy ? copy : "/");
-		snprintf(base, sizeof(base), "%.*s", (int)sizeof(base) - 1, slash + 1);
-	} else {
-		snprintf(dir, sizeof(dir), ".");
-		snprintf(base, sizeof(base), "%.*s", (int)sizeof(base) - 1, copy);
+	for (attempt = 0; attempt < 100; attempt++) {
+		snprintf(temp, sizeof(temp), ".%s.lsw.%d.%u", base, (int)getpid(), attempt);
+		fd = openat(dirfd, temp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+		if (fd != -1)
+			break;
+		if (errno != EEXIST) {
+			ret = errno;
+			snprintf(note, nnote, "cannot write in %.200s: %.200s", dir, strerror(ret));
+			return ret;
+		}
 	}
-	if (asprintf(&temp, "%s/.%s.lsw.XXXXXX", dir, base) < 0)
-		return ENOMEM;
-	if ((fd = mkstemp(temp)) == -1) {
-		ret = errno;
+	if (fd == -1) {
+		ret = EEXIST;
 		snprintf(note, nnote, "cannot write in %.200s: %.200s", dir, strerror(ret));
-		free(temp);
 		return ret;
 	}
 	if (fchmod(fd, st->st_mode & 07777) ||
@@ -1357,8 +1481,14 @@ static int write_atomic(const char *path, const struct stat *st, const char *dat
 		         strerror(ret));
 		goto out;
 	}
-	while (done < size && (written = write(fd, data + done, size - done)) > 0)
+	while (done < size) {
+		written = write(fd, data + done, size - done);
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+			break;
 		done += (size_t)written;
+	}
 	if (done < size) {
 		ret = errno ? errno : EIO;
 		snprintf(note, nnote, "cannot write %.200s: %.200s", temp, strerror(ret));
@@ -1371,19 +1501,87 @@ static int write_atomic(const char *path, const struct stat *st, const char *dat
 		goto out;
 	}
 	fd = -1;
-	if (rename(temp, path)) {
+	if (renameat(dirfd, temp, dirfd, base)) {
 		ret = errno;
-		snprintf(note, nnote, "cannot replace %.200s: %.200s", path, strerror(ret));
+		snprintf(note, nnote, "cannot replace %.200s: %.200s", base, strerror(ret));
 		goto out;
 	}
-	free(temp);
 	return 0;
 out:
 	if (fd != -1)
 		close(fd);
-	unlink(temp);
-	free(temp);
+	unlinkat(dirfd, temp, 0);
 	return ret;
+}
+
+/* Reads the resolver file through the already opened directory, refusing a symbolic link or
+ * anything that is not a bounded regular file.  fstat on the opened descriptor is the check
+ * that counts, so there is no lstat-to-open window for a swap. */
+static int read_conf_at(int dirfd, const char *name, char **data, size_t *size, struct stat *st)
+{
+	size_t done = 0;
+	ssize_t got = 0;
+	int fd, ret = 0;
+
+	*data = NULL;
+	*size = 0;
+	if ((fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)) == -1)
+		return errno;
+	if (fstat(fd, st)) {
+		ret = errno;
+		goto out;
+	}
+	if (!S_ISREG(st->st_mode)) {
+		ret = ENOTSUP;
+		goto out;
+	}
+	if (st->st_size < 0 || st->st_size > FILE_MAX) {
+		ret = EFBIG;
+		goto out;
+	}
+	if (!(*data = malloc((size_t)st->st_size + 1))) {
+		ret = ENOMEM;
+		goto out;
+	}
+	while (done < (size_t)st->st_size) {
+		got = read(fd, *data + done, (size_t)st->st_size - done);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		done += (size_t)got;
+	}
+	if (got < 0) {
+		ret = errno;
+		free(*data);
+		*data = NULL;
+		goto out;
+	}
+	(*data)[done] = 0;
+	*size = done;
+out:
+	close(fd);
+	return ret;
+}
+
+static int dir_is_safe(const struct stat *st)
+{
+	if (st->st_uid != 0 && st->st_uid != geteuid())
+		return 0;
+	if (st->st_mode & S_IWGRP)
+		return 0;
+	if ((st->st_mode & S_IWOTH) && (!(st->st_mode & S_ISVTX) || st->st_uid != 0))
+		return 0;
+	return 1;
+}
+
+static int file_is_safe(const struct stat *st)
+{
+	if (st->st_uid != 0 && st->st_uid != geteuid())
+		return 0;
+	if (st->st_mode & (S_IWGRP | S_IWOTH))
+		return 0;
+	return 1;
 }
 
 static void backup_write(const char *state, const char *data, size_t size)
@@ -1509,10 +1707,10 @@ static int direct_recompute(const char *state, const char *conf, char *note, siz
 {
 	struct direct_entry entries[64];
 	struct buffer content = { 0 }, block = { 0 };
-	char dir[PATH_MAX], *current = NULL, *base = NULL;
-	size_t current_size = 0, base_size = 0;
-	struct stat st;
-	int count, lock = -1, ret = 0;
+	char dir[PATH_MAX], name[NAME_MAX + 1], *current = NULL, *stripped = NULL;
+	size_t current_size = 0, stripped_size = 0;
+	struct stat st, dst;
+	int dirfd = -1, count, lock = -1, ret = 0;
 
 	note[0] = 0;
 	if (!state[0]) {
@@ -1523,26 +1721,48 @@ static int direct_recompute(const char *state, const char *conf, char *note, siz
 		snprintf(note, nnote, "cannot lock %.200s: %.200s", state, strerror(ret));
 		return ret;
 	}
-	if (lstat(conf, &st)) {
+	split_path(conf, dir, sizeof(dir), name, sizeof(name));
+	if (!name[0]) {
+		snprintf(note, nnote, "%.200s: %.200s", conf, strerror(EINVAL));
+		ret = EINVAL;
+		goto out;
+	}
+	if ((dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1) {
 		ret = errno;
-		snprintf(note, nnote, "%.200s: %.200s", conf, strerror(ret));
+		snprintf(note, nnote, "%.200s: %.200s", dir, strerror(ret));
 		goto out;
 	}
-	if (S_ISLNK(st.st_mode)) {
-		snprintf(note, nnote, "%.200s is a symbolic link, which another resolver owns", conf);
-		ret = ENOTSUP;
+	if (fstat(dirfd, &dst)) {
+		ret = errno;
+		snprintf(note, nnote, "%.200s: %.200s", dir, strerror(ret));
 		goto out;
 	}
-	if (!S_ISREG(st.st_mode)) {
-		snprintf(note, nnote, "%.200s is not a regular file", conf);
-		ret = ENOTSUP;
+	if (!dir_is_safe(&dst)) {
+		snprintf(note, nnote, "%.200s is in a directory another user can write or owns", dir);
+		ret = EACCES;
 		goto out;
 	}
-	if ((ret = read_file(conf, &current, &current_size))) {
-		snprintf(note, nnote, "%.200s: %.200s", conf, strerror(ret));
+	if ((ret = read_conf_at(dirfd, name, &current, &current_size, &st))) {
+		if (ret == ELOOP) {
+			snprintf(note, nnote, "%.200s is a symbolic link, which another resolver owns",
+			         conf);
+			ret = ENOTSUP;
+		} else if (ret == ENOTSUP) {
+			snprintf(note, nnote, "%.200s is not a regular file", conf);
+		} else {
+			snprintf(note, nnote, "%.200s: %.200s", conf, strerror(ret));
+		}
 		goto out;
 	}
-	if (!(base = strip_block(current, current_size, &base_size))) {
+	if (!file_is_safe(&st)) {
+		if (st.st_uid != 0 && st.st_uid != geteuid())
+			snprintf(note, nnote, "%.200s is owned by another user", conf);
+		else
+			snprintf(note, nnote, "%.200s can be written by another user", conf);
+		ret = EACCES;
+		goto out;
+	}
+	if (!(stripped = strip_block(current, current_size, &stripped_size))) {
 		ret = errno ? errno : ENOMEM;
 		if (ret == EINVAL)
 			snprintf(note, nnote, "%.200s has a lsw block without its end, so it is "
@@ -1556,7 +1776,8 @@ static int direct_recompute(const char *state, const char *conf, char *note, siz
 		ret = ENOMEM;
 		goto out;
 	}
-	if (!buffer_append(&content, count ? block.data : "") || !buffer_append(&content, base)) {
+	if (!buffer_append(&content, count ? block.data : "") ||
+	    !buffer_append(&content, stripped)) {
 		ret = ENOMEM;
 		goto out;
 	}
@@ -1564,29 +1785,31 @@ static int direct_recompute(const char *state, const char *conf, char *note, siz
 		ret = 0;	/* nothing to write, so no permission is needed either */
 		goto out;
 	}
-	if (access(conf, W_OK)) {
+	if (faccessat(dirfd, name, W_OK, 0)) {
 		snprintf(note, nnote, "%.200s is not writable", conf);
 		ret = EACCES;
 		goto out;
 	}
-	directory_of(conf, dir, sizeof(dir));
-	if (access(dir, W_OK)) {
+	if (faccessat(dirfd, ".", W_OK, 0)) {
 		snprintf(note, nnote, "%.200s is not writable", dir);
 		ret = EACCES;
 		goto out;
 	}
-	if ((ret = write_atomic(conf, &st, content.data, content.len, note, nnote)))
+	if ((ret = write_atomic_at(dirfd, dir, name, &st, content.data, content.len, note,
+	                           nnote)))
 		goto out;
 	if (count)
-		backup_write(state, base, base_size);
+		backup_write(state, stripped, stripped_size);
 	else
 		backup_remove(state);
 out:
+	if (dirfd != -1)
+		close(dirfd);
 	if (lock != -1)
 		close(lock);
 	free(content.data);
 	free(block.data);
-	free(base);
+	free(stripped);
 	free(current);
 	return ret;
 }
@@ -1604,78 +1827,294 @@ static int reconcile_block(const char *state, const char *conf, char *note, size
 	return direct_recompute(state, conf, note, nnote);
 }
 
-/* Whether any adapter has a record in @state.  A valid record is a live owner: the boot
- * cleanup leaves the block alone and lets the next change of the resolver reconcile it. */
-static int records_present(const char *state)
+enum state_presence {
+	STATE_NONE,
+	STATE_RECORDS,
+	STATE_UNCERTAIN,
+};
+
+static int numeric_uid_name(const char *name, uid_t *uid)
+{
+	const char *p;
+	char *end;
+	unsigned long value;
+
+	if (!name[0] || (name[0] == '0' && name[1]))
+		return 0;
+	for (p = name; *p; p++)
+		if (!isdigit((unsigned char)*p))
+			return 0;
+	errno = 0;
+	value = strtoul(name, &end, 10);
+	if (errno || *end || value > (unsigned long)(uid_t)-1)
+		return 0;
+	*uid = (uid_t)value;
+	return 1;
+}
+
+/* Any if-* entry is a live or unreadable owner, never an empty directory: a valid record means
+ * there is still an adapter using the block, and any malformed, unsafe or unreadable one makes
+ * ownership uncertain, so the boot cleanup leaves the block alone. */
+static int scan_state_dir_fd(int dirfd, uid_t owner)
 {
 	DIR *dir;
 	struct dirent *entry;
-	int found = 0;
+	int fd, result = STATE_NONE;
 
-	if (!state[0] || !(dir = opendir(state)))
-		return 0;
-	while (!found && (entry = readdir(dir))) {
+	if ((fd = dup(dirfd)) == -1)
+		return STATE_UNCERTAIN;
+	if (!(dir = fdopendir(fd))) {
+		close(fd);
+		return STATE_UNCERTAIN;
+	}
+	for (;;) {
 		struct dns_record record;
-		const char *iface;
+		const char *name;
+		int ret;
 
-		if (strncmp(entry->d_name, "if-", 3) ||
-		    !valid_interface_name(iface = entry->d_name + 3))
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			if (errno)
+				result = STATE_UNCERTAIN;
+			break;
+		}
+		name = entry->d_name;
+		if (strncmp(name, "if-", 3))
 			continue;
-		if (record_read(state, iface, &record))
-			found = 1;
+		if (!valid_interface_name(name + 3)) {
+			result = STATE_UNCERTAIN;
+			break;
+		}
+		ret = record_read_at(dirfd, name, owner, &record);
+		if (ret == RECORD_VALID) {
+			result = STATE_RECORDS;
+			break;
+		}
+		if (ret == RECORD_INVALID) {
+			result = STATE_UNCERTAIN;
+			break;
+		}
 	}
 	closedir(dir);
-	return found;
+	return result;
+}
+
+/* A directory that is part of another uid's state path must belong to that uid and not be
+ * writable by anyone else.  A mismatch is somebody else's directory, not a state directory to
+ * scan; an owned directory with unsafe permissions makes the answer uncertain. */
+static int open_state_child(int parent, const char *name, uid_t owner, int *unsafe)
+{
+	struct stat st;
+	int fd;
+
+	*unsafe = 0;
+	if ((fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return -1;
+	if (fstat(fd, &st) || st.st_uid != owner) {
+		close(fd);
+		return -1;
+	}
+	if (st.st_mode & 0022) {
+		close(fd);
+		*unsafe = 1;
+		return -1;
+	}
+	return fd;
+}
+
+static int open_scan_base(const char *path, int sticky_tmp)
+{
+	struct stat st;
+	int fd;
+
+	if ((fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return -1;
+	if (fstat(fd, &st) || st.st_uid != 0 || (st.st_mode & S_IWGRP) ||
+	    ((st.st_mode & S_IWOTH) && (!sticky_tmp || !(st.st_mode & S_ISVTX)))) {
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
+
+static int scan_own_state(const char *state)
+{
+	struct stat st;
+	int fd, result;
+
+	if ((fd = open(state, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return errno == ENOENT ? STATE_NONE : STATE_UNCERTAIN;
+	if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+		close(fd);
+		return STATE_UNCERTAIN;
+	}
+	result = scan_state_dir_fd(fd, geteuid());
+	close(fd);
+	return result;
 }
 
 /* A state directory of another uid is as live as our own.  The boot cleanup runs as root,
  * while the adapters are recorded under the uid of the user that started the driver. */
-static int other_records_under(const char *base, const char *subdir)
+static int scan_run_lsw(void)
 {
 	DIR *dir;
 	struct dirent *entry;
-	int found = 0;
+	int base, fd, result = STATE_NONE;
 
-	if (!(dir = opendir(base)))
-		return 0;
-	while (!found && (entry = readdir(dir))) {
-		char path[PATH_MAX];
+	if ((base = open_scan_base("/run/lsw", 0)) == -1)
+		return STATE_NONE;
+	if ((fd = dup(base)) == -1 || !(dir = fdopendir(fd))) {
+		if (fd != -1)
+			close(fd);
+		close(base);
+		return STATE_UNCERTAIN;
+	}
+	for (;;) {
+		uid_t uid;
+		int unsafe = 0, ufd, ndfd;
 
-		if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, ".."))
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			if (errno)
+				result = STATE_UNCERTAIN;
+			break;
+		}
+		if (!numeric_uid_name(entry->d_name, &uid))
 			continue;
-		snprintf(path, sizeof(path), "%s/%s/%s", base, entry->d_name, subdir);
-		found = records_present(path);
+		if ((ufd = open_state_child(base, entry->d_name, uid, &unsafe)) == -1) {
+			if (unsafe)
+				result = STATE_UNCERTAIN;
+			if (result != STATE_NONE)
+				break;
+			continue;
+		}
+		ndfd = open_state_child(ufd, "net-dns", uid, &unsafe);
+		close(ufd);
+		if (ndfd == -1) {
+			if (unsafe)
+				result = STATE_UNCERTAIN;
+			if (result != STATE_NONE)
+				break;
+			continue;
+		}
+		result = scan_state_dir_fd(ndfd, uid);
+		close(ndfd);
+		if (result != STATE_NONE)
+			break;
 	}
 	closedir(dir);
-	return found;
+	close(base);
+	return result;
 }
 
-static int tmp_records_present(void)
+static int scan_run_user(void)
 {
 	DIR *dir;
 	struct dirent *entry;
-	int found = 0;
+	int base, fd, result = STATE_NONE;
 
-	if (!(dir = opendir("/tmp")))
-		return 0;
-	while (!found && (entry = readdir(dir))) {
-		char path[PATH_MAX], *end;
-		struct stat st;
-		unsigned long uid;
+	if ((base = open_scan_base("/run/user", 0)) == -1)
+		return STATE_NONE;
+	if ((fd = dup(base)) == -1 || !(dir = fdopendir(fd))) {
+		if (fd != -1)
+			close(fd);
+		close(base);
+		return STATE_UNCERTAIN;
+	}
+	for (;;) {
+		uid_t uid;
+		int unsafe = 0, ufd, lfd, ndfd;
 
-		if (strncmp(entry->d_name, "lsw-net-dns-", 12))
-			continue;
 		errno = 0;
-		uid = strtoul(entry->d_name + 12, &end, 10);
-		if (errno || *end || !*end)
+		entry = readdir(dir);
+		if (!entry) {
+			if (errno)
+				result = STATE_UNCERTAIN;
+			break;
+		}
+		if (!numeric_uid_name(entry->d_name, &uid))
 			continue;
-		snprintf(path, sizeof(path), "/tmp/%s", entry->d_name);
-		if (lstat(path, &st) || !S_ISDIR(st.st_mode) || st.st_uid != (uid_t)uid)
+		if ((ufd = open_state_child(base, entry->d_name, uid, &unsafe)) == -1) {
+			if (unsafe)
+				result = STATE_UNCERTAIN;
+			if (result != STATE_NONE)
+				break;
 			continue;
-		found = records_present(path);
+		}
+		lfd = open_state_child(ufd, "lsw", uid, &unsafe);
+		close(ufd);
+		if (lfd == -1) {
+			if (unsafe)
+				result = STATE_UNCERTAIN;
+			if (result != STATE_NONE)
+				break;
+			continue;
+		}
+		ndfd = open_state_child(lfd, "net-dns", uid, &unsafe);
+		close(lfd);
+		if (ndfd == -1) {
+			if (unsafe)
+				result = STATE_UNCERTAIN;
+			if (result != STATE_NONE)
+				break;
+			continue;
+		}
+		result = scan_state_dir_fd(ndfd, uid);
+		close(ndfd);
+		if (result != STATE_NONE)
+			break;
 	}
 	closedir(dir);
-	return found;
+	close(base);
+	return result;
+}
+
+static int scan_tmp(void)
+{
+	static const char prefix[] = "lsw-net-dns-";
+	DIR *dir;
+	struct dirent *entry;
+	int base, fd, result = STATE_NONE;
+
+	if ((base = open_scan_base("/tmp", 1)) == -1)
+		return STATE_NONE;
+	if ((fd = dup(base)) == -1 || !(dir = fdopendir(fd))) {
+		if (fd != -1)
+			close(fd);
+		close(base);
+		return STATE_UNCERTAIN;
+	}
+	for (;;) {
+		uid_t uid;
+		int unsafe = 0, ufd;
+
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			if (errno)
+				result = STATE_UNCERTAIN;
+			break;
+		}
+		if (strncmp(entry->d_name, prefix, sizeof(prefix) - 1) ||
+		    !numeric_uid_name(entry->d_name + sizeof(prefix) - 1, &uid))
+			continue;
+		if ((ufd = open_state_child(base, entry->d_name, uid, &unsafe)) == -1) {
+			if (unsafe)
+				result = STATE_UNCERTAIN;
+			if (result != STATE_NONE)
+				break;
+			continue;
+		}
+		result = scan_state_dir_fd(ufd, uid);
+		close(ufd);
+		if (result != STATE_NONE)
+			break;
+	}
+	closedir(dir);
+	close(base);
+	return result;
 }
 
 /* Live records anywhere that this program keeps them.  An explicit state directory is the
@@ -1683,34 +2122,53 @@ static int tmp_records_present(void)
 static int any_records(const char *own)
 {
 	const char *override = secure_getenv("LSW_NET_STATE_DIR");
+	int result;
 
 	if (override)
-		return records_present(own);
-	if (records_present(own))
-		return 1;
-	if (other_records_under("/run/lsw", "net-dns"))
-		return 1;
-	if (other_records_under("/run/user", "lsw/net-dns"))
-		return 1;
-	return tmp_records_present();
+		return scan_own_state(own);
+	if ((result = scan_own_state(own)) != STATE_NONE)
+		return result;
+	if ((result = scan_run_lsw()) != STATE_NONE)
+		return result;
+	if ((result = scan_run_user()) != STATE_NONE)
+		return result;
+	return scan_tmp();
 }
 
 /* Boot-time cleanup of a block whose records are gone with /run: it runs from a systemd unit
  * before any adapter exists.  It removes only exact, complete marker blocks from a regular file
- * (the security checks of direct_recompute); a file with live records is left alone, and so is
- * one with nothing of ours in it. */
+ * (the security checks of direct_recompute); a file with live records, unreadable or malformed
+ * state, or nothing of ours in it is left alone. */
 static int dns_reconcile(void)
 {
 	char state[PATH_MAX], conf[PATH_MAX], note[DNS_REASON];
-	int ret;
+	int found, records, ret;
 
 	resolv_conf_path(conf, sizeof(conf));
-	if (!block_present(conf))
+	ret = block_check(conf, &found);
+	if (ret == ENOENT)
+		return 0;
+	if (ret) {
+		if (ret == ENOTSUP)
+			fprintf(stderr, "bju-net: %.200s is not a regular file\n", conf);
+		else
+			fprintf(stderr, "bju-net: %.200s: %.200s\n", conf, strerror(ret));
+		return ret;
+	}
+	if (!found)
 		return 0;
 	if (!state_dir(state, sizeof(state)))
 		state[0] = 0;
-	if (state[0] && any_records(state))
-		return 0;
+	if (state[0]) {
+		records = any_records(state);
+		if (records == STATE_RECORDS)
+			return 0;
+		if (records == STATE_UNCERTAIN) {
+			fprintf(stderr, "bju-net: leaving %.200s alone: a resolver state record "
+			        "is unreadable, malformed or unsafe\n", conf);
+			return 0;
+		}
+	}
 	ret = direct_recompute(state, conf, note, sizeof(note));
 	if (ret)
 		fprintf(stderr, "bju-net: %s\n", note);

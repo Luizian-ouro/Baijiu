@@ -131,7 +131,7 @@ reset() {
 	mkdir -p "$tmp/state"
 	printf '# the resolver of the system\nnameserver 9.9.9.9\noptions edns0\n' \
 		> "$tmp/resolv.conf"
-	export LSW_NET_IFACE=lsw0
+	export LSW_NET_IFACE=lsw0 LSW_NET_RESOLV_CONF=$tmp/resolv.conf
 	export LSW_NET_RESOLVECTL=$tmp/resolvectl LSW_NET_RESOLVCONF=$tmp/resolvconf
 }
 
@@ -415,6 +415,180 @@ check_status "the boot reconcile refuses an incomplete block" 22 \
 check "and leaves the damaged file unchanged" cmp "$tmp/boot-damaged.want" "$tmp/boot-damaged.conf"
 export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
 
+# ---- a hostile or broken state directory is uncertainty --------------
+#
+# The boot cleanup runs as root and reads state under paths controlled by
+# users.  A FIFO must not block it, a symbolic link to /dev/zero must not
+# stream for ever, a huge file must not be read, and an empty, partial or
+# non-regular record must not make it treat the block as unowned: with any
+# if-* state that cannot be trusted, it leaves the block where it is.
+
+for case in fifo zero huge empty partial mechanism-none writable; do
+	reset
+	resolvectl_gone
+	resolvconf_gone
+	printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+		>> "$tmp/resolv.conf"
+	cp "$tmp/resolv.conf" "$tmp/unsafe.want"
+	case $case in
+	fifo) mkfifo "$tmp/state/if-lsw0" ;;
+	zero) ln -s /dev/zero "$tmp/state/if-lsw0" ;;
+	huge) dd if=/dev/zero of="$tmp/state/if-lsw0" bs=1024 count=64 2>/dev/null
+		chmod 0600 "$tmp/state/if-lsw0" ;;
+	empty) : > "$tmp/state/if-lsw0" ;;
+	partial) printf 'applied=1\nservers=1.1.1.1\n' > "$tmp/state/if-lsw0" ;;
+	mechanism-none) printf 'mechanism=none\napplied=0\nservers=\nsearch=\nreason=none\n' \
+		> "$tmp/state/if-lsw0" ;;
+	writable)
+		printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
+			> "$tmp/state/if-lsw0"
+		chmod 0666 "$tmp/state/if-lsw0" ;;
+	esac
+	start=$(date +%s%N)
+	check_status "the boot reconcile leaves the block for $case state" 0 \
+		timeout 5 "$net" dns --reconcile
+	elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+	check "and does not wait for $case state" test "$elapsed_ms" -lt 3000
+	check "and leaves the file alone for $case state" cmp "$tmp/unsafe.want" "$tmp/resolv.conf"
+done
+
+# The refusal is reported, not silent: an unsafe state file is uncertainty,
+# not a valid live record and not an empty directory.
+reset
+resolvectl_gone
+resolvconf_gone
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+	>> "$tmp/resolv.conf"
+cp "$tmp/resolv.conf" "$tmp/unsafe-report.want"
+printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
+	> "$tmp/state/if-lsw0"
+chmod 0666 "$tmp/state/if-lsw0"
+out=$(timeout 5 "$net" dns --reconcile 2>&1)
+rc=$?
+check "the boot reconcile does not trust a writable state record" test "$rc" = 0
+check "and says why it left the block" sh -c '
+	printf "%s\n" "$1" | grep -qF "unreadable, malformed or unsafe"' sh "$out"
+check "and leaves the block alone" cmp "$tmp/unsafe-report.want" "$tmp/resolv.conf"
+
+# A state directory itself that another user can write is also uncertain.
+reset
+resolvectl_gone
+resolvconf_gone
+printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+	>> "$tmp/resolv.conf"
+cp "$tmp/resolv.conf" "$tmp/unsafe-dir.want"
+chmod 0777 "$tmp/state"
+check_status "the boot reconcile leaves the block for a writable state directory" 0 \
+	timeout 5 "$net" dns --reconcile
+check "and leaves the file alone" cmp "$tmp/unsafe-dir.want" "$tmp/resolv.conf"
+chmod 0755 "$tmp/state"
+
+# The resolver file itself must be a regular file of a size it can read, and
+# its errors are a refusal rather than a hang.
+reset
+resolvectl_gone
+resolvconf_gone
+mkfifo "$tmp/fifo.conf"
+export LSW_NET_RESOLV_CONF=$tmp/fifo.conf
+start=$(date +%s%N)
+check_status "the boot reconcile refuses a FIFO resolver file" 95 \
+	timeout 5 "$net" dns --reconcile
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "and does not wait on it" test "$elapsed_ms" -lt 3000
+check "and it is still a FIFO" test -p "$tmp/fifo.conf"
+
+reset
+resolvectl_gone
+resolvconf_gone
+ln -s /dev/zero "$tmp/zero-link.conf"
+export LSW_NET_RESOLV_CONF=$tmp/zero-link.conf
+start=$(date +%s%N)
+check_status "the boot reconcile refuses a resolver link to /dev/zero" 95 \
+	timeout 5 "$net" dns --reconcile
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "and does not read the stream" test "$elapsed_ms" -lt 3000
+check "and the link is still a link" test -L "$tmp/zero-link.conf"
+
+reset
+resolvectl_gone
+resolvconf_gone
+truncate -s 4194305 "$tmp/huge.conf"
+export LSW_NET_RESOLV_CONF=$tmp/huge.conf
+start=$(date +%s%N)
+check_status "the boot reconcile refuses an oversized resolver file" 27 \
+	timeout 5 "$net" dns --reconcile
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "and does not read it" test "$elapsed_ms" -lt 3000
+check "and leaves its size" test "$(stat -c %s "$tmp/huge.conf")" = 4194305
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
+# A resolver file that another user can write, or that sits in a directory
+# another user can write, is refused before any change.
+reset
+resolvectl_gone
+resolvconf_gone
+printf 'nameserver 9.9.9.9\n' > "$tmp/world-file.conf"
+chmod 0666 "$tmp/world-file.conf"
+cp "$tmp/world-file.conf" "$tmp/world-file.want"
+export LSW_NET_RESOLV_CONF=$tmp/world-file.conf
+check_status "a world-writable resolver file is refused" 13 "$net" dns 1.1.1.1
+check "and left unchanged" cmp "$tmp/world-file.want" "$tmp/world-file.conf"
+chmod 0644 "$tmp/world-file.conf"
+
+reset
+resolvectl_gone
+resolvconf_gone
+mkdir -p "$tmp/world-dir"
+printf 'nameserver 9.9.9.9\n' > "$tmp/world-dir/resolv.conf"
+cp "$tmp/world-dir/resolv.conf" "$tmp/world-dir.want"
+chmod 0777 "$tmp/world-dir"
+export LSW_NET_RESOLV_CONF=$tmp/world-dir/resolv.conf
+check_status "a resolver file in a world-writable directory is refused" 13 \
+	"$net" dns 1.1.1.1
+check "and left unchanged" cmp "$tmp/world-dir.want" "$tmp/world-dir/resolv.conf"
+chmod 0755 "$tmp/world-dir"
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
+# A direct apply to a FIFO is refused as well, without blocking.
+reset
+resolvectl_gone
+resolvconf_gone
+mkfifo "$tmp/apply-fifo.conf"
+export LSW_NET_RESOLV_CONF=$tmp/apply-fifo.conf
+check_status "an apply refuses a FIFO resolver file" 95 \
+	timeout 5 "$net" dns 1.1.1.1
+check "and the FIFO is still a FIFO" test -p "$tmp/apply-fifo.conf"
+export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
+if [ "$(id -u)" = 0 ]; then
+	reset
+	resolvectl_gone
+	resolvconf_gone
+	printf 'nameserver 9.9.9.9\n' > "$tmp/foreign-owner.conf"
+	chown 65534 "$tmp/foreign-owner.conf"
+	cp "$tmp/foreign-owner.conf" "$tmp/foreign-owner.want"
+	export LSW_NET_RESOLV_CONF=$tmp/foreign-owner.conf
+	check_status "a resolver file owned by another user is refused" 13 \
+		"$net" dns 1.1.1.1
+	check "and left unchanged" cmp "$tmp/foreign-owner.want" "$tmp/foreign-owner.conf"
+	export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
+	reset
+	resolvectl_gone
+	resolvconf_gone
+	printf '# BEGIN lsw (managed by bju-net; do not edit)\nnameserver 10.1.1.1\n# END lsw\n' \
+		>> "$tmp/resolv.conf"
+	cp "$tmp/resolv.conf" "$tmp/foreign-state.want"
+	printf 'mechanism=resolvectl\napplied=1\nservers=1.1.1.1\nsearch=\nreason=\n' \
+		> "$tmp/state/if-lsw0"
+	chown 65534 "$tmp/state/if-lsw0"
+	check_status "the boot reconcile leaves the block for a foreign-owned record" 0 \
+		timeout 5 "$net" dns --reconcile
+	check "and leaves the file alone" cmp "$tmp/foreign-state.want" "$tmp/resolv.conf"
+else
+	echo "SKIP ownership by another user: needs root"
+fi
+
 # ---- lines that only look like the markers of the block ---------------
 #
 # The block is the exact lines that this program writes.  Another program may
@@ -500,13 +674,13 @@ resolvconf_gone
 cp "$tmp/resolv.conf" "$tmp/original"
 cat > "$tmp/slow-both-resolvectl" <<'EOF'
 #!/bin/sh
-sleep 30 &
+sleep 30 </dev/null >/dev/null 2>&1 &
 echo $! >> "$LSW_NET_TEST_LOG.slow.pids"
 wait
 EOF
 cat > "$tmp/slow-both-resolvconf" <<'EOF'
 #!/bin/sh
-sleep 30 &
+sleep 30 </dev/null >/dev/null 2>&1 &
 echo $! >> "$LSW_NET_TEST_LOG.slow.pids"
 wait
 EOF
@@ -537,7 +711,7 @@ if [ "$1" = dns ]; then
 	exit 0
 fi
 if [ "$1" = domain ]; then
-	sleep 30 &
+	sleep 30 </dev/null >/dev/null 2>&1 &
 	echo $! >> "$LSW_NET_TEST_LOG.domain.pids"
 	wait
 fi

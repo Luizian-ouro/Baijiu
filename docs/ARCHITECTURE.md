@@ -1229,12 +1229,21 @@ applies them with `lsw-net`:
   helper calls; a helper that runs out of time is killed with its process group and the next mechanism is tried.
 * What each adapter wants is recorded under `/run/lsw/<uid>/net-dns` (or the runtime directory or `/tmp` when that
   is not writable). Every change recomputes the marked block from those records; with none left, the block is removed
-  without touching other entries or reordering the file. The records do not survive a reboot, so the packages install
-  `lsw-net-reconcile.service` in `sysinit.target`, which runs `bju-net dns --reconcile`: it removes only a complete
-  block of the exact markers from a regular file when no live record exists, and refuses symbolic links and damaged
-  blocks. `bju net status` reports the mechanism in use and warns about a block no record owns. Every helper that
-  `bju` captures (for `net status`, `doctor`, package and firmware queries) is bounded by `LSW_TOOL_TIMEOUT` (10 s),
-  killed with its process group on timeout, and reported as not answering in the text and JSON output.
+  without touching other entries or reordering the file. The file is opened through its directory with `O_NOFOLLOW`,
+  checked with `fstat` for ownership and safe permissions (a regular file of root or the caller in a directory not
+  writable by others), and replaced atomically in that directory. The records do not survive a reboot, so the
+  packages install `lsw-net-reconcile.service` in `sysinit.target`, which runs `bju-net dns --reconcile`: it removes
+  only a complete block of the exact markers from such a regular file when no live record exists. A state record is
+  read without following symlinks, blocking on a FIFO or reading an unbounded file; cross-uid state must be a
+  regular file of that uid that others cannot write. Any valid `if-*` record (including `mechanism=none`) or any
+  unreadable, malformed, non-regular or unsafe state record makes ownership uncertain, and reconcile then leaves the
+  block alone; when it finds one of its blocks, a symbolic link holding it or an incomplete block is refused with a
+  nonzero status that fails the unit. `bju net status` reports the mechanism in use and warns about a block no
+  record owns. Every helper that `bju` captures is bounded by `LSW_TOOL_TIMEOUT` (10 s) and killed with its process
+  group on timeout. `net status` and the `doctor` checks that call a tool report that it did not answer (doctor also
+  in its JSON detail); package-version and `sha256sum` warnings, and `bju trace` on standard error, say so as well,
+  while `trace --json` has no timeout field and internal helpers whose failure already means an unknown value
+  (`uname`, `systemctl --user`, `mokutil --sb-state`) do not add a message.
 
 Protocol drivers, such as the ones of WinPcap, bind to network adapters. The adapters that they find are the Ethernet
 interfaces of Linux, whose drivers have nothing to do with Windows. So `ndis.sys` answers what a driver asks of its adapter (the
