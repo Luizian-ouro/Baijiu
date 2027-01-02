@@ -77,7 +77,7 @@ provides. Direct3D 8 to 12 are translated to Vulkan.
   adapters, and `bju net status` says what is there
 * **a lifecycle**: `/opt/lsw/<version>` with `current` as a link, `bju update [--check|--version]`,
   tarballs whose SHA-256 is checked before they are unpacked, and `uninstall.sh --force`
-* **diagnosis**: `bju doctor`, thirteen checks with `--json`, `bju version` with the pins, and `bju trace` for the prefix's processes, driver hosts and kernel messages
+* **diagnosis**: `bju doctor`, thirteen checks with `--json`, `bju version` with the pins, `bju trace` for the prefix's processes, driver hosts, sampled CPU/thread state, bounded session-log tail and kernel messages, and a per-prefix session log of what `services.exe`/`winedevice.exe` wrote
 * **two things the engine had only on paper**: `max_user_mb` covers reply buffers now and is exact,
   and `bju-net` refuses to put a packet on an interface that LSW did not make
 * **CI**, and [docs/PARITY.md](docs/PARITY.md): every capability of WSL next to what this fork does,
@@ -321,13 +321,31 @@ bju net status                          interfaces, routes, name servers, helper
 bju mounts                              the drives, from both sides
 bju path --linux 'C:\windows'           the same file, named for the other side
 bju doctor                              what works and what does not
-bju trace                               the processes, driver hosts and kernel messages
+bju trace                               processes, driver hosts, their log and CPU state
+bju trace --sample 500 --json           sample driver hosts for 500 ms, as JSON
 bju trace --channels +relay -- app.exe  run a program with those WINEDEBUG channels
 bju usb list [HOST]                     devices attached here, or those that HOST exports
 bju usb attach HOST BUSID               bring in a device that usbipd exports there
 ```
 
 `LSW_PREFIX` and `WINEPREFIX` say which prefix a program runs in, whatever the default is.
+
+The session log of a prefix is `$XDG_RUNTIME_DIR/lsw/<prefix>.log` (with
+`/tmp/lsw-<uid>/lsw/<prefix>.log` when `XDG_RUNTIME_DIR` is not set). It is private (`0600`) and
+holds the stdout and stderr of `services.exe`, `winedevice.exe` and the other helpers that
+`lsw-session` starts, with timestamped markers for session start and stop, service start and
+restart, and driver hosts starting and ending. A new session moves the old log to `.log.1`
+(replacing an older `.log.1`) and starts a fresh one; during a session, a log that passes 256 KiB
+is truncated to its last 64 KiB with a marker. The current log and its previous rotation stay
+in the runtime directory for inspection after the session ends. `bju trace` prints the path and
+the last at most 20 lines (8 KiB, each line capped at 512 bytes) as text or in its `log` JSON
+object (`path`, `present`, `truncated`, `tail`). For live driver hosts it samples `/proc` for
+250 ms by default (`--sample MS` changes or disables it with `0`) and reports each process's
+state, CPU time and CPU percentage, its threads' states and percentages, and warnings for a
+process or thread burning at least 80% CPU or stuck in `D` (uninterruptible) state; the JSON
+adds `sample_ms` and per-process `state`, `cpu_ms`, `cpu_percent`, `busy`, `stuck`, `warning`
+and `threads`. `LSW_PROC_ROOT` points the trace's process and stat lookups at another tree, which
+the tests use with fake driver hosts.
 
 The two sides see each other's programs: a Windows command prompt has `unix`, which runs a Linux
 program and gives back its exit status (`unix -p` turns `Z:\path` into `/path`), and Windows
@@ -583,8 +601,8 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | | |
 |---|---|
 | `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
-| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace`, `usb`, `install` (with fake package managers) |
-| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals |
+| `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own), the session, `service`, `trace` (log tail bounds and sampled CPU/stuck states from a fake `/proc`), `usb`, `install` (with fake package managers) |
+| `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, rotation and truncation) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |

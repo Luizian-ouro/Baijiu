@@ -54,3 +54,9 @@ char *lsw_session_pidfile(const char *prefix)
 {
 	return session_file(prefix, "pid");
 }
+
+/* the log of the services and driver hosts that the session keeps up */
+char *lsw_session_log(const char *prefix)
+{
+	return session_file(prefix, "log");
+}

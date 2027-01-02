@@ -61,9 +61,10 @@ struct lsw_session_msg {
 	uint64_t arg[2];	/* EXEC: argc, and the size of the arguments that follow */
 };
 
-/* where the session of a prefix keeps its socket and its pid file */
+/* where the session of a prefix keeps its socket, pid file and log */
 char *lsw_session_dir(void);
 char *lsw_session_socket(const char *prefix);
 char *lsw_session_pidfile(const char *prefix);
+char *lsw_session_log(const char *prefix);
 
 #endif

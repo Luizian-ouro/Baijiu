@@ -43,6 +43,7 @@ export LSW_PREFIX=$tmp/prefix
 mkdir -p "$XDG_RUNTIME_DIR" "$LSW_ROOT/bin" "$LSW_PREFIX/drive_c"
 : > "$LSW_TEST_LOG"
 sock=$XDG_RUNTIME_DIR/lsw/prefix.sock
+logfile=$XDG_RUNTIME_DIR/lsw/prefix.log
 
 # wineserver -p goes into the background and exits; wine runs services.exe and stays
 cat > "$LSW_ROOT/bin/wineserver" <<'EOF'
@@ -56,20 +57,32 @@ if [ -n "$LSW_SESSION_ADDED" ]; then echo "wine $* added" >> "$LSW_TEST_LOG"
 else echo "wine $*" >> "$LSW_TEST_LOG"
 fi
 case $1 in
-*services.exe) exec sleep 1000 ;;
+*services.exe)
+	echo "services-stdout"
+	echo "services-stderr" >&2
+	exec sleep 1000 ;;
+cmd)
+	if [ "$3" = spam ]; then
+		head -c 400000 /dev/zero | tr '\0' x >&2
+	fi
+	;;
 esac
 exit 0
 EOF
 chmod 755 "$LSW_ROOT/bin/wineserver" "$LSW_ROOT/bin/wine"
 
-wait_for_line() {	# pattern
+wait_for_file() {	# file pattern
 	local i
 
-	for i in $(seq 100); do
-		grep -q "$1" "$LSW_TEST_LOG" && return 0
+	for i in $(seq 200); do
+		grep -q "$2" "$1" && return 0
 		sleep 0.02
 	done
 	return 1
+}
+
+wait_for_line() {	# pattern
+	wait_for_file "$LSW_TEST_LOG" "$1"
 }
 
 # ask the session something; prints the value of the reply
@@ -123,6 +136,25 @@ check "services.exe was started" wait_for_line 'services.exe'
 check "services.exe stays" pgrep -P "$pid" >/dev/null
 check "the socket is private" test "$(stat -c %a "$sock")" = 600
 check "ping without clients" test "$(ask 1)" = 0
+
+# the driver host output goes to the prefix's session log, with markers
+check "the session has a log" test -s "$logfile"
+check "the log is private" test "$(stat -c %a "$logfile")" = 600
+check "the log begins with a timestamped session marker" \
+	sh -c 'head -n 1 "$1" | grep -Eq "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+Z \[lsw-session\] session start"' sh "$logfile"
+check "services.exe start is marked" wait_for_file "$logfile" "services.exe started (pid "
+check "services.exe stdout is captured" wait_for_file "$logfile" '^services-stdout$'
+check "services.exe stderr is captured" wait_for_file "$logfile" '^services-stderr$'
+WINEPREFIX=$LSW_PREFIX bash -c 'exec -a "C:\\windows\\system32\\winedevice.exe" sleep 1000' &
+host_pid=$!
+pids+=("$host_pid")
+check "a driver host start is marked" wait_for_file "$logfile" "driver host started (pid $host_pid"
+kill "$host_pid"
+wait "$host_pid" 2>/dev/null
+check "a driver host end is marked" wait_for_file "$logfile" "driver host ended (pid $host_pid)"
+cp "$logfile" "$tmp/log.before"
+check "a second session is refused" sh -c '"$1" --prefix "$2" --foreground >/dev/null 2>&1; [ $? = 2 ]' sh "$session" "$LSW_PREFIX"
+check "and leaves the running log alone" cmp -s "$logfile" "$tmp/log.before"
 
 # the session notices a client that has gone away a moment later
 wait_count() {	# N
@@ -215,6 +247,7 @@ for f in b, d, s:
 	f.close()
 sys.exit(1 if failures else 0)
 PY
+check "a program's output stays on its descriptors" sh -c '! grep -qx hi "$1"' sh "$logfile"
 
 # the launcher joins the session, unless it is told not to
 : > "$LSW_TEST_LOG"
@@ -232,10 +265,14 @@ wait "$pid"
 check "the session exited with 0" test $? = 0
 check "the socket is gone" test ! -e "$sock"
 check "the pid file is gone" test ! -e "$XDG_RUNTIME_DIR/lsw/prefix.pid"
+check "the log has a stop marker" wait_for_file "$logfile" 'session stop'
 
 # nothing that uses the prefix: it ends by itself
 start 1
 check "a session with an idle timeout" test -S "$sock"
+check "the previous log is rotated aside" test -s "$logfile.1"
+check "and it holds the stopped session" sh -c 'grep -q "session stop" "$1"' sh "$logfile.1"
+check "the new log starts fresh" sh -c 'grep -q "session start" "$1" && ! grep -q "session stop" "$1"' sh "$logfile"
 for i in $(seq 60); do
 	kill -0 "$pid" 2>/dev/null || break
 	sleep 0.05
@@ -274,6 +311,15 @@ check "the signal ends it" sh -c '"$1" --prefix "$2" --foreground >/dev/null 2>&
 printf '[session]\nboot_command = echo booted\n' > "$LSW_PREFIX/lsw.conf"
 start 600
 check "the boot command runs" wait_for_line '^wine cmd /c echo booted$'
+stop "$pid"
+wait "$pid" 2>/dev/null
+
+# a driver host that writes without end is truncated, keeping the recent tail
+printf '[session]\nboot_command = spam\n' > "$LSW_PREFIX/lsw.conf"
+start 600
+check "large output keeps its recent tail" wait_for_file "$logfile" xxxxx
+check "large host output is truncated" wait_for_file "$logfile" "log truncated"
+check "the log stays bounded" sh -c '[ "$(stat -c %s "$1")" -le 262144 ]' sh "$logfile"
 stop "$pid"
 wait "$pid" 2>/dev/null
 rm -f "$LSW_PREFIX/lsw.conf"

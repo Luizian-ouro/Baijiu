@@ -138,6 +138,7 @@ the FFmpeg run had the module loaded.
 | EasyAntiCheat, BattlEye | the clients for Linux are found and passed on | with stand-ins, **not with a game** |
 | Compatibility tool of Steam | runs games with the bridge of an installed Proton | 64-bit and 32-bit programs with a stand-in for the client, **not with Steam or a game** |
 | Installing, uninstalling | works | Ubuntu 24.04, 7.0 |
+| Diagnostics | `bju doctor` (13 checks), `bju version`, `bju net status`, `bju status` and `bju trace [--json]`; the session captures stdout and stderr of `services.exe`, `winedevice.exe` and the other session helpers into a timestamped per-prefix log (`$XDG_RUNTIME_DIR/lsw/<prefix>.log`), rotated and truncated, and `bju trace` shows its path and a bounded tail; trace also samples driver hosts' process and thread states and CPU time and warns of a thread or process burning CPU or stuck in `D` state | `tests/session.sh` (captured output, markers, rotation, truncation, second session refused without changing the log) and `tests/cli.sh` (trace text and JSON log bounds, idle/busy/stuck fake driver hosts from a fake `/proc` via `LSW_PROC_ROOT`), plus packaging checks | the CPU/stuck warning is only a short sample in `bju trace` (250 ms by default), not a persistent watchdog or a doctor check; `D` and `T` are the only stuck/stopped states recognized; tests use fake processes and a fake `/proc`, not a real Wine driver host that spins |
 
 ## Programs that have been run
 

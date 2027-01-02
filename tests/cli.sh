@@ -592,9 +592,13 @@ check_status "trace" 0 "$lsw" trace
 check "trace names the prefix" sh -c '"$1" trace | grep -q "^prefix:"' sh "$lsw"
 check_status "trace --json" 0 "$lsw" trace --json
 check "the JSON has a prefix" sh -c '"$1" trace --json | grep -q "\"prefix\":"' sh "$lsw"
+check "the JSON has a log object" sh -c '"$1" trace --json | grep -q "\"log\":{\"path\":"' sh "$lsw"
 check "the JSON is one line" test "$("$lsw" trace --json | wc -l)" = 1
 check_status "channels need a program" 1 "$lsw" trace --channels +relay
 check_status "an argument that is not one" 1 "$lsw" trace nope
+check_status "sample needs a number" 1 "$lsw" trace --sample nope
+check_status "sample refuses a negative time" 1 "$lsw" trace --sample -1
+check_status "sample of zero is allowed" 0 "$lsw" trace --sample 0
 check_status "a program with channels" 0 "$lsw" trace --channels +relay -- cmd
 check "the channels reach wine" grep -q '^+relay$' "$LSW_TEST_LOG.env"
 
@@ -606,8 +610,99 @@ trace_pid=$!
 sleep 0.2
 check "a driver host is listed" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "driver .*winedevice.exe"' sh "$pref" "$lsw"
 check "and it is in the JSON" sh -c 'LSW_PREFIX=$1 "$2" trace --json | grep -q "\"kind\":\"driver\""' sh "$pref" "$lsw"
+check "a live driver host is sampled by default" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "^sample:   250 ms"' sh "$pref" "$lsw"
 kill "$trace_pid" 2>/dev/null
 wait "$trace_pid" 2>/dev/null
+
+# the session log is shown by path and a bounded recent tail
+mkdir -p "$XDG_RUNTIME_DIR/lsw"
+trace_log=$XDG_RUNTIME_DIR/lsw/trace-prefix.log
+{
+	i=1
+	while [ $i -le 100 ]; do echo "old line $i"; i=$((i + 1)); done
+	echo "recent driver line"
+	head -c 700 /dev/zero | tr '\0' y
+	echo
+} > "$trace_log"
+check "trace names the session log" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "driver log: $3"' sh "$pref" "$lsw" "$trace_log"
+check "trace shows the recent tail" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "recent driver line"' sh "$pref" "$lsw"
+check "trace marks a truncated tail" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "driver log: $3 (truncated)"' sh "$pref" "$lsw" "$trace_log"
+cat > "$tmp/check_trace_log.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw, path = sys.argv[1:4]
+out = subprocess.check_output([lsw, "trace", "--json"],
+			      env=dict(os.environ, LSW_PREFIX=prefix), text=True)
+d = json.loads(out)
+log = d["log"]
+assert log["path"] == path, log
+assert log["present"] is True, log
+assert log["truncated"] is True, log
+tail = log["tail"]
+assert 0 < len(tail) <= 20, len(tail)
+assert all(len(line) <= 512 for line in tail), [len(x) for x in tail]
+assert any(line == "recent driver line" for line in tail), tail
+assert not any(line == "old line 1" for line in tail), tail
+PY
+check "the trace JSON has a bounded log tail" python3 "$tmp/check_trace_log.py" "$pref" "$lsw" "$trace_log"
+
+# driver hosts and their threads: idle, burning CPU and stuck, from a fake /proc
+fake_proc=$tmp/proc
+mkdir -p "$fake_proc/4101/task/4101" "$fake_proc/4102/task/4102" "$fake_proc/4103/task/4103"
+fake_stat() {	# pid comm state utime stime file
+	printf '%s (%s) %s 1 1 1 0 -1 4194304 0 0 0 0 %s %s 0 20 0 1 0 100 1000 1 0\n' \
+		"$1" "$2" "$3" "$4" "$5" > "$6"
+}
+for fp in 4101 4102 4103; do
+	printf 'C:\\windows\\system32\\winedevice.exe\0' > "$fake_proc/$fp/cmdline"
+	printf 'WINEPREFIX=%s\0' "$pref" > "$fake_proc/$fp/environ"
+done
+fake_stat 4101 winedevice.exe S 10 0 "$fake_proc/4101/stat"
+fake_stat 4101 winedevice.exe S 10 0 "$fake_proc/4101/task/4101/stat"
+fake_stat 4103 winedevice.exe D 5 0 "$fake_proc/4103/stat"
+fake_stat 4103 winedevice.exe D 5 0 "$fake_proc/4103/task/4103/stat"
+fake_idle() {
+	fake_stat 4102 winedevice.exe R 0 0 "$fake_proc/4102/stat"
+	fake_stat 4102 winedevice.exe R 0 0 "$fake_proc/4102/task/4102/stat"
+}
+fake_busy() {
+	fake_stat 4102 winedevice.exe R 5000 0 "$fake_proc/4102/stat"
+	fake_stat 4102 winedevice.exe R 5000 0 "$fake_proc/4102/task/4102/stat"
+}
+fake_idle
+( sleep 0.3; fake_busy ) &
+spike=$!
+trace_text=$(LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --sample 600 2>&1)
+wait "$spike"
+check "trace warns of a driver host burning CPU" sh -c 'printf "%s\n" "$1" | grep -q "warning:.*burning CPU"' sh "$trace_text"
+check "and of one stuck in state D" sh -c 'printf "%s\n" "$1" | grep -q "warning:.*stuck (state D)"' sh "$trace_text"
+check "the thread state is shown" sh -c 'printf "%s\n" "$1" | grep -q "thread 4103: state D"' sh "$trace_text"
+check "the idle driver host is shown too" sh -c 'printf "%s\n" "$1" | grep -q "thread 4101: state S"' sh "$trace_text"
+fake_idle
+( sleep 0.3; fake_busy ) &
+spike=$!
+LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --json --sample 600 > "$tmp/trace_proc.json" 2>&1
+wait "$spike"
+cat > "$tmp/check_trace_proc.py" <<'PY'
+import json, sys
+
+d = json.load(open(sys.argv[1]))
+assert d["sample_ms"] == 600, d["sample_ms"]
+procs = {p["pid"]: p for p in d["processes"]}
+idle, busy, stuck = procs[4101], procs[4102], procs[4103]
+assert idle["kind"] == busy["kind"] == stuck["kind"] == "driver"
+assert idle["state"] == "S" and idle["sampled"] is True
+assert idle["busy"] is False and idle["stuck"] is False
+assert idle["cpu_percent"] < 80, idle
+assert busy["state"] == "R" and busy["sampled"] is True
+assert busy["busy"] is True and busy["cpu_percent"] >= 80, busy
+assert "burning CPU" in busy["warning"], busy
+assert any(t["busy"] and "burning CPU" in t["warning"] for t in busy["threads"]), busy["threads"]
+assert stuck["state"] == "D" and stuck["stuck"] is True and stuck["busy"] is False
+assert "stuck" in stuck["warning"], stuck
+assert any(t["tid"] == 4103 and t["state"] == "D" and t["stuck"] for t in stuck["threads"]), stuck["threads"]
+PY
+check "the trace JSON separates idle, busy and stuck driver hosts" python3 "$tmp/check_trace_proc.py" "$tmp/trace_proc.json"
 # ---- the devices of another machine ---------------------------------
 
 # vhci-hcd is not loaded and usbip is not run for real; a directory that looks

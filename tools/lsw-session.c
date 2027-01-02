@@ -48,14 +48,22 @@ _Static_assert(sizeof(struct lsw_session_msg) == LSW_SESSION_MAX, "a message is 
 #define RESTART_MAX	3
 #define RESTART_MS	1000
 #define KILL_MS		5000
+#define LOG_MAX		(256 * 1024)
+#define LOG_KEEP	(64 * 1024)
+#define MAX_HOSTS	64
 
 static const char *root;
 static const char *prefix;
 static char *socket_path;
 static char *pid_path;
+static char *log_path;
+static int log_fd = -1;
 static int idle_timeout = 600;
 static int listen_fd = -1;
 static volatile sig_atomic_t stop_signal;
+static pid_t host_pids[MAX_HOSTS];
+static int nr_host_pids;
+static uint64_t last_host_scan;
 
 struct client {
 	int fd;
@@ -109,15 +117,104 @@ static void __attribute__((noreturn, format(printf, 2, 3))) fail(int status, con
 
 static void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 
+static void log_line(const char *text)
+{
+	struct timespec ts;
+	struct tm tm;
+	char head[64], *line;
+	int len;
+
+	if (log_fd < 0)
+		return;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	gmtime_r(&ts.tv_sec, &tm);
+	strftime(head, sizeof(head), "%Y-%m-%dT%H:%M:%S", &tm);
+	len = asprintf(&line, "%s.%03ldZ [lsw-session] %s\n", head, ts.tv_nsec / 1000000, text);
+	/* diagnostics must not take the session down */
+	if (len > 0) {
+		ssize_t ignored = write(log_fd, line, len);
+
+		(void)ignored;
+	}
+	free(line);
+}
+
 static void note(const char *fmt, ...)
 {
 	va_list ap;
+	char *text;
 
 	fputs("bju-session: ", stderr);
 	va_start(ap, fmt);
 	vfprintf(stderr, fmt, ap);
 	va_end(ap);
 	fputc('\n', stderr);
+	if (log_fd < 0)
+		return;
+	va_start(ap, fmt);
+	if (vasprintf(&text, fmt, ap) >= 0) {
+		log_line(text);
+		free(text);
+	}
+	va_end(ap);
+}
+
+/* Keep one log of the session: truncate it when it would grow without bound,
+ * holding on to the end.  The children hold the same descriptor with
+ * O_APPEND, so a truncation keeps working for them too. */
+static void bound_log(void)
+{
+	struct stat st;
+	char *tail;
+	ssize_t got, off;
+	char what[128];
+
+	if (log_fd < 0 || fstat(log_fd, &st) || st.st_size <= LOG_MAX)
+		return;
+	off = st.st_size - LOG_KEEP;
+	tail = malloc(LOG_KEEP + 1);
+	if (!tail || ftruncate(log_fd, 0)) {
+		free(tail);
+		ftruncate(log_fd, 0);
+		return;
+	}
+	got = pread(log_fd, tail, LOG_KEEP, off);
+	if (got > 0 && off > 0) {
+		char *nl = memchr(tail, '\n', got);
+
+		if (nl) {
+			got -= nl + 1 - tail;
+			memmove(tail, nl + 1, got);
+		}
+	}
+	if (got < 0)
+		got = 0;
+	snprintf(what, sizeof(what), "log truncated, kept its last %zd bytes", got);
+	log_line(what);
+	if (got > 0) {
+		ssize_t ignored = write(log_fd, tail, got);
+
+		(void)ignored;
+	}
+	free(tail);
+}
+
+static void open_log(void)
+{
+	char *old;
+
+	log_path = lsw_session_log(prefix);
+	if (!log_path) {
+		note("cannot make the path of the session log");
+		return;
+	}
+	old = aprintf("%s.1", log_path);
+	unlink(old);
+	rename(log_path, old);		/* one previous session, at most */
+	free(old);
+	log_fd = open(log_path, O_RDWR | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+	if (log_fd < 0)
+		note("cannot open %s: %s", log_path, strerror(errno));
 }
 
 /* ---- the environment of the prefix --------------------------------- */
@@ -265,6 +362,37 @@ static void make_paths(void)
 
 /* ---- children ------------------------------------------------------ */
 
+/* The standard output and error of the children go to the session log; the
+ * launcher's protocol descriptors are not touched. */
+static void child_stdio(int quiet_stdin)
+{
+	int out;
+
+	if (quiet_stdin) {
+		int in = open("/dev/null", O_RDONLY);
+
+		if (in >= 0) {
+			dup2(in, 0);
+			if (in > 2)
+				close(in);
+		}
+	}
+	if (log_fd >= 0) {
+		if (log_fd != 1)
+			dup2(log_fd, 1);
+		if (log_fd != 2)
+			dup2(log_fd, 2);
+		return;
+	}
+	out = open("/dev/null", O_WRONLY);
+	if (out >= 0) {
+		dup2(out, 1);
+		dup2(out, 2);
+		if (out > 2)
+			close(out);
+	}
+}
+
 static pid_t spawn(char *const argv[])
 {
 	pid_t pid = fork();
@@ -272,6 +400,7 @@ static pid_t spawn(char *const argv[])
 	if (pid < 0)
 		return -1;
 	if (!pid) {
+		child_stdio(0);
 		execvp(argv[0], argv);
 		_exit(127);
 	}
@@ -328,7 +457,7 @@ static int wait_for(pid_t pid, int timeout_ms, const char *what)
 	}
 }
 
-/* like spawn, with the standard files on /dev/null */
+/* like spawn, with stdin on /dev/null; its output still goes to the log */
 static pid_t spawn_quiet(char *const argv[])
 {
 	pid_t pid = fork();
@@ -336,15 +465,7 @@ static pid_t spawn_quiet(char *const argv[])
 	if (pid < 0)
 		return -1;
 	if (!pid) {
-		int null = open("/dev/null", O_RDWR);
-
-		if (null >= 0) {
-			dup2(null, 0);
-			dup2(null, 1);
-			dup2(null, 2);
-			if (null > 2)
-				close(null);
-		}
+		child_stdio(1);
 		execvp(argv[0], argv);
 		_exit(127);
 	}
@@ -553,6 +674,83 @@ static pid_t find_services(void)
 	return found;
 }
 
+/* Note the winedevice.exe processes of our prefix as they come and go.  They
+ * inherit services.exe's standard ends, which are the session log. */
+static void scan_driver_hosts(void)
+{
+	DIR *dir;
+	struct dirent *entry;
+	char alive[MAX_HOSTS] = {0};
+	int i;
+
+	if (now_ms() - last_host_scan < 500)
+		return;
+	last_host_scan = now_ms();
+	dir = opendir("/proc");
+	if (!dir)
+		return;
+	while ((entry = readdir(dir))) {
+		char *args, *env, cmd[512];
+		size_t args_size, env_size, len = 0;
+		pid_t pid;
+
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		pid = atoi(entry->d_name);
+		if (pid == getpid())
+			continue;
+		for (i = 0; i < nr_host_pids; i++)
+			if (host_pids[i] == pid)
+				break;
+		if (i < nr_host_pids) {
+			alive[i] = 1;
+			continue;
+		}
+		args = read_proc_file(pid, "cmdline", &args_size);
+		if (!args)
+			continue;
+		if (!argv0_is(args, args_size, "winedevice.exe")) {
+			free(args);
+			continue;
+		}
+		env = read_proc_file(pid, "environ", &env_size);
+		if (env && env_size &&
+		    memmem(env, env_size, env_prefix, strlen(env_prefix) + 1)) {
+			size_t pos;
+
+			for (pos = 0; pos < args_size && len + 1 < sizeof(cmd); pos++) {
+				if (args[pos])
+					cmd[len++] = args[pos];
+				else if (len && cmd[len - 1] != ' ')
+					cmd[len++] = ' ';
+			}
+			while (len && cmd[len - 1] == ' ')
+				len--;
+			cmd[len] = 0;
+			if (nr_host_pids < MAX_HOSTS) {
+				host_pids[nr_host_pids] = pid;
+				alive[nr_host_pids] = 1;
+				nr_host_pids++;
+				note("driver host started (pid %d): %s", pid, cmd);
+			}
+		}
+		free(env);
+		free(args);
+	}
+	closedir(dir);
+	for (i = 0; i < nr_host_pids; ) {
+		if (alive[i]) {
+			i++;
+			continue;
+		}
+		note("driver host ended (pid %d)", host_pids[i]);
+		memmove(host_pids + i, host_pids + i + 1,
+			(nr_host_pids - i - 1) * sizeof(*host_pids));
+		memmove(alive + i, alive + i + 1, nr_host_pids - i - 1);
+		nr_host_pids--;
+	}
+}
+
 /* A client that asks for the Task Scheduler before the service manager serves
  * gets SCHED_E_SERVICE_NOT_RUNNING, as a launcher did.  Wait until a client can
  * ask, which also starts the scheduler; clients of the socket wait meanwhile. */
@@ -587,8 +785,10 @@ static pid_t start_services(void)
 	if (pid > 0)
 		wait_quiet(pid, 120 * 1000);
 
-	if ((found = find_services()))
+	if ((found = find_services())) {
+		note("services.exe running (pid %d)", found);
 		return found;
+	}
 
 	argv[0] = aprintf("%s/bin/wine", root);
 	argv[1] = "C:\\windows\\system32\\services.exe";
@@ -597,6 +797,8 @@ static pid_t start_services(void)
 	free(argv[0]);
 	if (pid < 0)
 		note("cannot run services.exe: %s", strerror(errno));
+	else
+		note("services.exe started (pid %d)", pid);
 	return pid;
 }
 
@@ -640,7 +842,8 @@ static void services_gone(void)
 	}
 	services_restarts++;
 	restart_at = now_ms() + RESTART_MS;
-	note("services.exe stopped, starting it again in %d ms", RESTART_MS);
+	note("services.exe stopped, starting it again in %d ms (restart %d)",
+	     RESTART_MS, services_restarts);
 }
 
 static void reap(void)
@@ -692,8 +895,13 @@ static void finish(int status)
 	int i;
 
 	/* in the reverse order of the start: services, then the server */
+	note("session stop");
 	stop_services();
 	stop_wineserver();
+	if (log_fd >= 0) {
+		close(log_fd);
+		log_fd = -1;
+	}
 	for (i = 0; i < nr_clients; i++)
 		close(clients[i].fd);
 	if (listen_fd >= 0)
@@ -1009,25 +1217,36 @@ static void handle_client(struct client *c)
 		close(fds[i]);
 }
 
+/* Refuse a second session before its log moves the running one away. */
+static void check_no_session(void)
+{
+	struct sockaddr_un addr = { .sun_family = AF_UNIX };
+	int old;
+
+	if (strlen(socket_path) >= sizeof(addr.sun_path))
+		fail(1, "%s is too long for a socket", socket_path);
+	if (access(socket_path, F_OK))
+		return;
+	strcpy(addr.sun_path, socket_path);
+	old = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+	if (old >= 0 && !connect(old, (struct sockaddr *)&addr, sizeof(addr))) {
+		close(old);
+		fail(2, "there is a session for %s already", prefix);
+	}
+	if (old >= 0)
+		close(old);
+	/* a session that died without cleaning up leaves its file */
+	unlink(socket_path);
+}
+
 static void open_socket(void)
 {
 	struct sockaddr_un addr = { .sun_family = AF_UNIX };
-	int fd, old;
+	int fd;
 
 	if (strlen(socket_path) >= sizeof(addr.sun_path))
 		fail(1, "%s is too long for a socket", socket_path);
 	strcpy(addr.sun_path, socket_path);
-	if (!access(socket_path, F_OK)) {
-		old = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-		if (old >= 0 && !connect(old, (struct sockaddr *)&addr, sizeof(addr))) {
-			close(old);
-			fail(2, "there is a session for %s already", prefix);
-		}
-		if (old >= 0)
-			close(old);
-		/* a session that died without cleaning up leaves its file */
-		unlink(socket_path);
-	}
 	fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
 	if (fd < 0)
 		fail(3, "cannot make a socket: %s", strerror(errno));
@@ -1149,6 +1368,9 @@ int main(int argc, char **argv)
 	signal(SIGINT, on_signal);
 	setup_environment();
 	make_paths();
+	check_no_session();
+	open_log();
+	note("session start for %s (pid %d)", prefix, getpid());
 	prepare_prefix();
 	open_socket();
 
@@ -1178,7 +1400,9 @@ int main(int argc, char **argv)
 
 		if (stop_signal)
 			finish(0);
+		bound_log();
 		reap();
+		scan_driver_hosts();
 		if (!services_pid && restart_at && now_ms() >= restart_at) {
 			restart_at = 0;
 			services_pid = start_services();
@@ -1213,6 +1437,7 @@ int main(int argc, char **argv)
 				continue;
 			fail(3, "cannot poll: %s", strerror(errno));
 		}
+		bound_log();
 		polled = nr_clients;
 		if (fds[0].revents & POLLIN)
 			accept_client();

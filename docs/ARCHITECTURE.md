@@ -689,6 +689,30 @@ The security of devices: the server checks the security descriptor of a device w
 the device. Services count as SYSTEM for this. The flag is only noticed if it's given to `IoCreateDevice()`, not if a driver
 sets it later. The `Security` value of an `.inf` file isn't applied to physical devices.
 
+### Sessions and what the driver hosts print (`tools/lsw-session.c`, `tools/lsw.c`)
+
+`lsw-session` starts `services.exe` (through `wineboot` or directly) and keeps it up, and Wine
+starts the `winedevice.exe` hosts of the prefix's drivers under it. Their stdout and stderr are
+not discarded: the session opens a private log at `$XDG_RUNTIME_DIR/lsw/<prefix>.log` (or
+`/tmp/lsw-<uid>/lsw/<prefix>.log`) and gives its descriptor to every helper it starts and to
+`services.exe`; the hosts inherit it. `EXEC` still passes the launcher's three descriptors to the
+program and nothing else. The session writes timestamped lines for its own markers: session start
+and stop, `services.exe` start, stop and restart, and when a `winedevice.exe` of the prefix has
+appeared or gone in `/proc`. A new session moves the old log to `.log.1` and replaces any older
+`.log.1`; while it runs, each turn of the event loop truncates a log that passed 256 KiB,
+keeping its last 64 KiB and a marker. The log stays in the runtime directory for inspection after
+the session ends.
+
+`bju trace` reads the same path. It shows the path and the last at most 20 lines (at most 8 KiB,
+lines capped at 512 bytes) in text and in its JSON `log` object, so a huge log or one long line
+cannot flood the terminal or JSON. It also reads `/proc/<pid>/stat` and `/proc/<pid>/task/*/stat`
+of the prefix's processes, including the driver hosts: state, cumulative CPU time, and a second
+sample after 250 ms by default when a driver host is live (`--sample MS` chooses the time, `0`
+disables sampling). A process or thread whose CPU time over that window is at least 80% is
+marked busy and gets a `burning CPU` warning; `D` (uninterruptible) state is `stuck`, and `T` is
+`stopped`. The JSON carries the same state per process and per thread, bounded to 32 threads per
+process. `LSW_PROC_ROOT` replaces `/proc` for those lookups so the tests can use a fake tree.
+
 ### Microsoft's driver framework (`kmdf/`)
 
 Drivers for the Kernel-Mode Driver Framework contain little more than callbacks; what

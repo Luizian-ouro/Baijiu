@@ -34,6 +34,7 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../include/uapi/lsw.h"
@@ -5021,9 +5022,9 @@ static void usage(FILE *out)
 		"       bju wine arguments...   run Wine tools in the prefix, e.g. bju wine winecfg\n"
 		"       bju service list|start NAME|stop NAME|query NAME\n"
 		"                               the services of the prefix, through sc\n"
-		"       bju trace [--json] [--channels LIST] [-- PROGRAM ...]\n"
-		"                               processes, driver hosts and kernel messages; with --,\n"
-		"                               run PROGRAM with those WINEDEBUG channels\n"
+		"       bju trace [--json] [--sample MS] [--channels LIST] [-- PROGRAM ...]\n"
+		"                               processes, driver hosts, their log and CPU state;\n"
+		"                               with --, run PROGRAM with those WINEDEBUG channels\n"
 		"       bju usb list [HOST]     the devices attached from another machine, or\n"
 		"                               those that HOST exports with usbipd\n"
 		"       bju usb attach HOST BUSID\n"
@@ -5109,15 +5110,57 @@ static int service_command(int argc, char **argv)
 
 /* ---- tracing ------------------------------------------------------- */
 
+#define TRACE_MAX_PROCS		64
+#define TRACE_MAX_THREADS	32
+#define TRACE_LOG_TAIL		(8 * 1024)
+#define TRACE_LOG_LINES		20
+#define TRACE_LOG_LINE		512
+#define TRACE_BUSY_PERCENT	80.0
+#define TRACE_DEFAULT_SAMPLE_MS	250
+#define TRACE_MAX_SAMPLE_MS	60000
+
+struct traced_thread {
+	int tid;
+	char state;
+	unsigned long long ticks0, ticks;
+	double percent;
+	int busy, stuck;
+	char warning[128];
+};
+
 struct traced {
 	int pid;
 	const char *kind;
 	char command[4096];
+	char state;
+	int have_stat;
+	unsigned long long ticks0, ticks;
+	double percent;
+	int busy, stuck;
+	int sampled;
+	int nr_threads;
+	struct traced_thread threads[TRACE_MAX_THREADS];
+	char warning[256];
 };
+
+struct trace_log {
+	char *path;
+	int present;
+	int truncated;
+	int count;
+	char *lines[TRACE_LOG_LINES];
+};
+
+static const char *proc_root(void)
+{
+	const char *p = getenv("LSW_PROC_ROOT");
+
+	return p && *p ? p : "/proc";
+}
 
 static ssize_t read_proc_file(int pid, const char *name, char *buf, size_t size)
 {
-	char *path = format("/proc/%d/%s", pid, name);
+	char *path = format("%s/%d/%s", proc_root(), pid, name);
 	ssize_t got;
 	int fd;
 
@@ -5184,7 +5227,7 @@ static const char *process_kind(const char *cmdline)
 
 static int trace_processes(const char *prefix, struct traced *out, int max)
 {
-	DIR *dir = opendir("/proc");
+	DIR *dir = opendir(proc_root());
 	struct dirent *entry;
 	char *want = format("WINEPREFIX=%s", prefix);
 	int count = 0;
@@ -5232,6 +5275,332 @@ static int trace_processes(const char *prefix, struct traced *out, int max)
 	return count;
 }
 
+/* state, utime and stime of a /proc/<pid>/stat (or a thread's stat) */
+static int read_stat_file(const char *path, char *state, unsigned long long *ticks)
+{
+	char buf[4096], *end, *copy, *tok, *save = NULL;
+	unsigned long long utime = 0, stime = 0;
+	int fd, idx = 0, seen = 0;
+	ssize_t got;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	got = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (got <= 0)
+		return -1;
+	buf[got] = 0;
+	end = strrchr(buf, ')');
+	if (!end)
+		return -1;
+	copy = strdup(end + 1);
+	if (!copy)
+		return -1;
+	for (tok = strtok_r(copy, " \t\r\n", &save); tok;
+	     tok = strtok_r(NULL, " \t\r\n", &save), idx++) {
+		if (idx == 0) {
+			*state = tok[0];
+			seen |= 1;
+		} else if (idx == 11) {
+			utime = strtoull(tok, NULL, 10);
+			seen |= 2;
+		} else if (idx == 12) {
+			stime = strtoull(tok, NULL, 10);
+			seen |= 4;
+			break;
+		}
+	}
+	free(copy);
+	if (seen != 7)
+		return -1;
+	*ticks = utime + stime;
+	return 0;
+}
+
+static int read_proc_ticks(int pid, char *state, unsigned long long *ticks)
+{
+	char *path = format("%s/%d/stat", proc_root(), pid);
+	int ret = read_stat_file(path, state, ticks);
+
+	free(path);
+	return ret;
+}
+
+static int read_thread_ticks(int pid, int tid, char *state, unsigned long long *ticks)
+{
+	char *path = format("%s/%d/task/%d/stat", proc_root(), pid, tid);
+	int ret = read_stat_file(path, state, ticks);
+
+	free(path);
+	return ret;
+}
+
+static int trace_read_threads(struct traced *p)
+{
+	char *dirpath = format("%s/%d/task", proc_root(), p->pid);
+	DIR *dir = opendir(dirpath);
+	struct dirent *entry;
+	int count = 0;
+
+	free(dirpath);
+	if (!dir)
+		return 0;
+	while ((entry = readdir(dir)) && count < TRACE_MAX_THREADS) {
+		char state;
+		unsigned long long ticks;
+		int tid;
+
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		tid = atoi(entry->d_name);
+		if (read_thread_ticks(p->pid, tid, &state, &ticks))
+			continue;
+		p->threads[count].tid = tid;
+		p->threads[count].state = state;
+		p->threads[count].ticks0 = ticks;
+		p->threads[count].ticks = ticks;
+		count++;
+	}
+	closedir(dir);
+	p->nr_threads = count;
+	return count;
+}
+
+static void trace_snapshot_begin(struct traced *procs, int count)
+{
+	int i;
+
+	for (i = 0; i < count; i++) {
+		struct traced *p = &procs[i];
+
+		p->have_stat = !read_proc_ticks(p->pid, &p->state, &p->ticks0);
+		p->ticks = p->ticks0;
+		p->nr_threads = 0;
+		if (p->have_stat)
+			trace_read_threads(p);
+	}
+}
+
+static void warn_append(char *dst, size_t size, const char *fmt, ...)
+	__attribute__((format(printf, 3, 4)));
+
+static void warn_append(char *dst, size_t size, const char *fmt, ...)
+{
+	size_t used = strlen(dst);
+	va_list ap;
+	int ret;
+
+	if (used) {
+		if (used + 2 >= size)
+			return;
+		dst[used++] = ';';
+		dst[used++] = ' ';
+	} else if (used + 1 >= size) {
+		return;
+	}
+	va_start(ap, fmt);
+	ret = vsnprintf(dst + used, size - used, fmt, ap);
+	va_end(ap);
+	(void)ret;
+}
+
+static void trace_state_warning(char *dst, size_t size, char state, int nr)
+{
+	if (state == 'D') {
+		if (nr > 0)
+			warn_append(dst, size, "thread %d stuck (state D)", nr);
+		else
+			warn_append(dst, size, "stuck (state D)");
+	} else if (state == 'T') {
+		if (nr > 0)
+			warn_append(dst, size, "thread %d stopped (state T)", nr);
+		else
+			warn_append(dst, size, "stopped (state T)");
+	}
+}
+
+static long trace_clk_tck(void)
+{
+	long clk = sysconf(_SC_CLK_TCK);
+
+	return clk > 0 ? clk : 100;
+}
+
+static double cpu_percent(unsigned long long before, unsigned long long after,
+			  double elapsed_ms, long clk)
+{
+	if (elapsed_ms <= 0 || after <= before || clk <= 0)
+		return 0.0;
+	return (double)(after - before) * 100000.0 / ((double)clk * elapsed_ms);
+}
+
+static void trace_snapshot_end(struct traced *procs, int count, int sampled,
+			       double elapsed_ms)
+{
+	long clk = trace_clk_tck();
+	int i, t;
+
+	for (i = 0; i < count; i++) {
+		struct traced *p = &procs[i];
+
+		p->sampled = sampled;
+		p->warning[0] = 0;
+		p->busy = p->stuck = 0;
+		p->percent = 0.0;
+		if (sampled && p->have_stat) {
+			char state;
+			unsigned long long ticks;
+
+			if (!read_proc_ticks(p->pid, &state, &ticks)) {
+				p->state = state;
+				p->ticks = ticks;
+			}
+			p->percent = cpu_percent(p->ticks0, p->ticks, elapsed_ms, clk);
+		}
+		if (!p->have_stat)
+			continue;
+		if (p->percent >= TRACE_BUSY_PERCENT) {
+			p->busy = 1;
+			warn_append(p->warning, sizeof(p->warning), "burning CPU (%.1f%%)", p->percent);
+		}
+		if (p->state == 'D')
+			p->stuck = 1;
+		trace_state_warning(p->warning, sizeof(p->warning), p->state, 0);
+		for (t = 0; t < p->nr_threads; t++) {
+			struct traced_thread *th = &p->threads[t];
+
+			th->warning[0] = 0;
+			th->busy = th->stuck = 0;
+			th->percent = 0.0;
+			if (sampled) {
+				char state;
+				unsigned long long ticks;
+
+				if (!read_thread_ticks(p->pid, th->tid, &state, &ticks)) {
+					th->state = state;
+					th->ticks = ticks;
+				}
+				th->percent = cpu_percent(th->ticks0, th->ticks, elapsed_ms, clk);
+			}
+			if (th->percent >= TRACE_BUSY_PERCENT) {
+				th->busy = 1;
+				warn_append(th->warning, sizeof(th->warning), "burning CPU (%.1f%%)", th->percent);
+				warn_append(p->warning, sizeof(p->warning), "thread %d burning CPU (%.1f%%)",
+					    th->tid, th->percent);
+			}
+			if (th->state == 'D') {
+				th->stuck = 1;
+				warn_append(th->warning, sizeof(th->warning), "stuck (state D)");
+				warn_append(p->warning, sizeof(p->warning), "thread %d stuck (state D)", th->tid);
+			} else if (th->state == 'T') {
+				warn_append(th->warning, sizeof(th->warning), "stopped (state T)");
+				warn_append(p->warning, sizeof(p->warning), "thread %d stopped (state T)", th->tid);
+			}
+		}
+	}
+}
+
+static void trace_log_read(const char *prefix, struct trace_log *log)
+{
+	char *buf;
+	struct stat st;
+	off_t start = 0;
+	ssize_t got;
+	size_t want;
+	int fd, i;
+
+	memset(log, 0, sizeof(*log));
+	log->path = lsw_session_log(prefix);
+	if (!log->path)
+		log->path = strdup("");
+	if (!log->path)
+		return;
+	fd = open(log->path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return;
+	log->present = 1;
+	if (fstat(fd, &st) || st.st_size <= 0) {
+		close(fd);
+		return;
+	}
+	if (st.st_size > TRACE_LOG_TAIL) {
+		start = st.st_size - TRACE_LOG_TAIL;
+		log->truncated = 1;
+		want = TRACE_LOG_TAIL;
+	} else {
+		want = st.st_size;
+	}
+	buf = malloc(want + 1);
+	if (!buf) {
+		close(fd);
+		return;
+	}
+	got = pread(fd, buf, want, start);
+	close(fd);
+	if (got <= 0) {
+		free(buf);
+		return;
+	}
+	buf[got] = 0;
+	{
+		char *p = buf, *lines[TRACE_LOG_LINES] = {0};
+		int line_count = 0;
+
+		if (start > 0) {
+			char *nl = strchr(p, '\n');
+
+			if (nl)
+				p = nl + 1;
+		}
+		while (*p) {
+			char *nl = strchr(p, '\n');
+			size_t len = nl ? (size_t)(nl - p) : strlen(p);
+
+			if (len && p[len - 1] == '\r')
+				len--;
+			if (len) {
+				char *line;
+
+				if (len > TRACE_LOG_LINE) {
+					len = TRACE_LOG_LINE;
+					log->truncated = 1;
+				}
+				line = malloc(len + 1);
+				if (line) {
+					memcpy(line, p, len);
+					line[len] = 0;
+					sanitize_text(line);
+					if (line_count == TRACE_LOG_LINES) {
+						free(lines[0]);
+						memmove(lines, lines + 1,
+							(TRACE_LOG_LINES - 1) * sizeof(*lines));
+						line_count--;
+						log->truncated = 1;
+					}
+					lines[line_count++] = line;
+				}
+			}
+			if (!nl)
+				break;
+			p = nl + 1;
+		}
+		for (i = 0; i < line_count; i++)
+			log->lines[i] = lines[i];
+		log->count = line_count;
+	}
+	free(buf);
+}
+
+static void trace_log_free(struct trace_log *log)
+{
+	int i;
+
+	free(log->path);
+	for (i = 0; i < log->count; i++)
+		free(log->lines[i]);
+}
+
 static void trace_messages(const char *text, int json)
 {
 	char *copy = strdup(text ? text : ""), *line, *save = NULL;
@@ -5264,14 +5633,23 @@ static int trace_command(int argc, char **argv)
 {
 	const char *prefix = prefix_path(), *channels = NULL;
 	struct traced *procs;
+	struct trace_log log;
 	char *dmesg;
-	int json = 0, status = 0, count, i;
+	int json = 0, status = 0, count, i, sample_ms = -1, sampled = 0;
+	double elapsed_ms = 0.0;
 
 	for (i = 0; i < argc; i++) {
 		if (!strcmp(argv[i], "--json")) {
 			json = 1;
 		} else if (!strcmp(argv[i], "--channels") && i + 1 < argc) {
 			channels = argv[++i];
+		} else if (!strcmp(argv[i], "--sample") && i + 1 < argc) {
+			char *end;
+			long value = strtol(argv[++i], &end, 10);
+
+			if (*end || value < 0 || value > TRACE_MAX_SAMPLE_MS)
+				return USAGE_ERROR;
+			sample_ms = (int)value;
 		} else if (!strcmp(argv[i], "--")) {
 			if (i + 1 >= argc)
 				return USAGE_ERROR;
@@ -5287,24 +5665,83 @@ static int trace_command(int argc, char **argv)
 	if (channels)
 		return USAGE_ERROR;
 
-	procs = calloc(64, sizeof(*procs));
+	procs = calloc(TRACE_MAX_PROCS, sizeof(*procs));
 	if (!procs)
 		die("out of memory");
-	count = trace_processes(prefix, procs, 64);
+	count = trace_processes(prefix, procs, TRACE_MAX_PROCS);
+	if (sample_ms < 0) {
+		int has_driver = 0;
+
+		for (i = 0; i < count; i++)
+			if (!strcmp(procs[i].kind, "driver"))
+				has_driver = 1;
+		sample_ms = has_driver ? TRACE_DEFAULT_SAMPLE_MS : 0;
+	}
+	trace_snapshot_begin(procs, count);
+	if (sample_ms > 0 && count > 0) {
+		struct timespec start, end, left = {
+			.tv_sec = sample_ms / 1000,
+			.tv_nsec = (long)(sample_ms % 1000) * 1000000,
+		};
+
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		while (nanosleep(&left, &left) < 0 && errno == EINTR)
+			;
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		elapsed_ms = (end.tv_sec - start.tv_sec) * 1000.0 +
+			     (end.tv_nsec - start.tv_nsec) / 1000000.0;
+		sampled = 1;
+	}
+	trace_snapshot_end(procs, count, sampled, elapsed_ms);
+	trace_log_read(prefix, &log);
 	dmesg = capture_tool((char *[]){ "dmesg", "--level=err,warn", NULL }, &status);
 
 	if (json) {
 		printf("{\"prefix\":");
 		json_string(stdout, prefix);
-		printf(",\"module\":%s,\"processes\":[",
-		       access("/dev/lsw", F_OK) == 0 ? "true" : "false");
-		for (i = 0; i < count; i++) {
+		printf(",\"module\":%s,\"sample_ms\":%d,\"log\":{\"path\":",
+		       access("/dev/lsw", F_OK) == 0 ? "true" : "false", sample_ms);
+		json_string(stdout, log.path);
+		printf(",\"present\":%s,\"truncated\":%s,\"tail\":[",
+		       log.present ? "true" : "false", log.truncated ? "true" : "false");
+		for (i = 0; i < log.count; i++) {
 			if (i)
 				fputc(',', stdout);
-			printf("{\"pid\":%d,\"kind\":", procs[i].pid);
-			json_string(stdout, procs[i].kind);
-			printf(",\"command\":");
-			json_string(stdout, procs[i].command);
+			json_string(stdout, log.lines[i]);
+		}
+		printf("]},\"processes\":[");
+		for (i = 0; i < count; i++) {
+			struct traced *p = &procs[i];
+
+			if (i)
+				fputc(',', stdout);
+			printf("{\"pid\":%d,\"kind\":", p->pid);
+			json_string(stdout, p->kind);
+			printf(",\"state\":\"%c\",\"cpu_ms\":%llu,\"cpu_percent\":%.1f,"
+			       "\"busy\":%s,\"stuck\":%s,\"sampled\":%s,\"warning\":",
+			       p->have_stat ? p->state : '?',
+			       p->have_stat ? p->ticks * 1000ull / (unsigned long long)trace_clk_tck() : 0,
+			       p->percent, p->busy ? "true" : "false",
+			       p->stuck ? "true" : "false", p->sampled ? "true" : "false");
+			json_string(stdout, p->warning);
+			printf(",\"threads\":[");
+			for (int t = 0; t < p->nr_threads; t++) {
+				struct traced_thread *th = &p->threads[t];
+
+				if (t)
+					fputc(',', stdout);
+				printf("{\"tid\":%d,\"state\":\"%c\",\"cpu_ms\":%llu,"
+				       "\"cpu_percent\":%.1f,\"busy\":%s,\"stuck\":%s,"
+				       "\"warning\":",
+				       th->tid, th->state,
+				       th->ticks * 1000ull / (unsigned long long)trace_clk_tck(),
+				       th->percent, th->busy ? "true" : "false",
+				       th->stuck ? "true" : "false");
+				json_string(stdout, th->warning);
+				fputc('}', stdout);
+			}
+			printf("],\"command\":");
+			json_string(stdout, p->command);
 			fputc('}', stdout);
 		}
 		printf("],\"messages\":");
@@ -5314,9 +5751,34 @@ static int trace_command(int argc, char **argv)
 		printf("prefix:   %s\n", prefix);
 		printf("module:   %s\n", access("/dev/lsw", F_OK) == 0 ? "/dev/lsw" :
 		       "no /dev/lsw; programs run with ntsync or wineserver");
+		printf("driver log: %s%s\n", log.path && *log.path ? log.path : "(none)",
+		       log.truncated ? " (truncated)" : "");
+		if (!log.present)
+			printf("  (no session log)\n");
+		else if (!log.count)
+			printf("  (empty)\n");
+		else
+			for (i = 0; i < log.count; i++)
+				printf("  %s\n", log.lines[i]);
+		if (sampled)
+			printf("sample:   %d ms\n", sample_ms);
 		printf("processes:\n");
-		for (i = 0; i < count; i++)
-			printf("  %d %-8s %s\n", procs[i].pid, procs[i].kind, procs[i].command);
+		for (i = 0; i < count; i++) {
+			struct traced *p = &procs[i];
+
+			printf("  %d %-8s %c %s\n", p->pid, p->kind,
+			       p->have_stat ? p->state : '?', p->command);
+			if (p->sampled)
+				printf("    cpu %.1f%%%s\n", p->percent,
+				       p->nr_threads ? "" : " (process)");
+			for (int t = 0; t < p->nr_threads && p->sampled; t++)
+				printf("    thread %d: state %c, cpu %.1f%%%s\n",
+				       p->threads[t].tid, p->threads[t].state,
+				       p->threads[t].percent,
+				       p->threads[t].warning[0] ? ", warning" : "");
+			if (p->warning[0])
+				printf("    warning: %s\n", p->warning);
+		}
 		if (!count)
 			printf("  (none)\n");
 		printf("kernel messages for bju:\n");
@@ -5325,6 +5787,7 @@ static int trace_command(int argc, char **argv)
 		else
 			printf("  (dmesg is not readable)\n");
 	}
+	trace_log_free(&log);
 	free(dmesg);
 	free(procs);
 	return OK;
