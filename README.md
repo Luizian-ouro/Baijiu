@@ -399,6 +399,7 @@ zero CPU time and no warning; a thread that exits or is reused is reported with 
 CPU time and no warning (threads have no `sampled` field). `LSW_PROC_ROOT` points both the
 trace's and the session's `/proc` lookups at another tree, which the tests use with fake driver
 hosts.
+
 The two sides see each other's programs: a Windows command prompt has `unix`, which runs a Linux
 program and gives back its exit status (`unix -p` turns `Z:\path` into `/path`), and Windows
 programs find the directories of Linux at the end of their `PATH`, as the `Z:` drive, unless
