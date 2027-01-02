@@ -136,8 +136,11 @@ of each tarball — and a `SHA256SUMS` over them.  The noble `.deb` files carry
 `.noble` before their extension in the release (`baijiu_<version>_amd64.noble.deb`
 and `baijiu-dkms_<version>_amd64.noble.deb`), because bookworm and noble build
 packages of the same name and version.
-`v0.1.0` was the first release, `v0.1.1` the second, and `v0.1.2` is the
-current one; releases from `v0.1.3` carry both Debian pairs.
+`v0.1.0` was the first release, `v0.1.1` the second, and `v0.1.3` is the
+current one; `v0.1.2` and earlier carried only the bookworm `.deb` pair, while
+releases from `v0.1.3` carry both Debian pairs.  `v0.1.3` also adds `bju usb
+export` and `unexport`, and smoke-tests `bju update` with the previous tree
+kept on failure.
 [docs/PACKAGING.md](docs/PACKAGING.md) describes the portable bundle and the
 Debian packages, what each installs and cannot do, and
 [packaging/arch/README.md](packaging/arch/README.md) the Arch package.  The

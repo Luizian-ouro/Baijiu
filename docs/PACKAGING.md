@@ -374,7 +374,7 @@ NET_GROUP=lsw-net` does them.  The command is also in `README.md`, with what
 it allows.
 
 The source format is `3.0 (native)`, so the package version is `VERSION` and
-carries no Debian revision.  A revision for a distribution — `0.1.2-1`, or an
+carries no Debian revision.  A revision for a distribution — `0.1.3-1`, or an
 Ubuntu package from the same tree — needs a non-native format such as
 `3.0 (quilt)`, with an upstream tarball beside it, because a native package
 cannot express one.
@@ -390,7 +390,8 @@ for this tree.  Pushing it builds every artifact and publishes them as a GitHub
 release; `.github/workflows/release.yml` is what runs, and nothing is published
 by hand.  Releases from `v0.1.3` carry both Debian pairs; `v0.1.0`, `v0.1.1`
 and `v0.1.2` predate the noble packages and carried only the bookworm `.deb`
-files.
+files.  A `v0.1.3` release therefore publishes fifteen assets: the fourteen
+payload files below and `SHA256SUMS`.
 
 | file in the release | what it is | built by |
 | --- | --- | --- |
