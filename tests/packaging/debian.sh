@@ -188,6 +188,19 @@ check "the commands are not in baijiu-dkms" sh -c \
 	"! grep 'baijiu-dkms/' '$debian/rules' | grep -q 'usr/bin'"
 check "the licences are put where the Arch package puts them" grep -q \
 	'debian/baijiu/usr/share/licenses/baijiu/LICENSE.LGPL-2.1' "$debian/rules"
+check "the boot resolver unit is installed" grep -q \
+	'packaging/lsw-net-reconcile.service.*usr/lib/systemd/system/lsw-net-reconcile.service' \
+	"$top/scripts/install-module.sh"
+check "and enabled for sysinit" grep -q \
+	'usr/lib/systemd/system/sysinit.target.wants/lsw-net-reconcile.service' \
+	"$top/scripts/install-module.sh"
+check "the unit runs the safe reconcile" grep -qx \
+	'ExecStart=/opt/lsw/current/bin/bju-net dns --reconcile' \
+	"$top/packaging/lsw-net-reconcile.service"
+check "the unit is wanted by sysinit" grep -qx 'WantedBy=sysinit.target' \
+	"$top/packaging/lsw-net-reconcile.service"
+check "uninstall removes the boot resolver unit" grep -q \
+	'lsw-net-reconcile.service' "$top/scripts/uninstall.sh"
 
 # The maintainer scripts of the module register the version of the sources that
 # they remove and add, and they take it from the package rather than repeat it:

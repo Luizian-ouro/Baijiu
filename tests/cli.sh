@@ -288,6 +288,143 @@ check_status "doctor --json" 2 "$lsw" doctor --json
 check "the JSON has every check" test "$("$lsw" doctor --json | grep -o '"name"' | wc -l)" = 13
 check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1
 
+# ---- a helper that hangs --------------------------------------------
+#
+# capture_tool bounds every helper that a report runs; the bound is one
+# LSW_TOOL_TIMEOUT for the test, the helper and its children are killed, and
+# the report says that it did not answer instead of hanging.
+
+mkdir -p "$tmp/hangbin" "$tmp/net-state"
+cat > "$tmp/sleepy-tool" <<'EOF'
+#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! >> "$LSW_TEST_LOG.hang.pids"
+wait
+EOF
+chmod 755 "$tmp/sleepy-tool"
+cp "$tmp/sleepy-tool" "$tmp/hangbin/dkms"
+chmod 755 "$tmp/hangbin/dkms"
+printf '# the resolver of the test\nnameserver 9.9.9.9\n' > "$tmp/net-resolv.conf"
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 LSW_NET_RESOLVECTL="$tmp/sleepy-tool" \
+	LSW_NET_STATE_DIR="$tmp/net-state" LSW_NET_RESOLV_CONF="$tmp/net-resolv.conf" \
+	LSW_NET_RESOLVCONF="$tmp/no-resolvconf" "$lsw" net status 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "net status returns when resolvectl hangs" test "$rc" = 0
+check "and says resolvectl did not answer" sh -c \
+	'printf "%s\n" "$1" | grep -qF "resolvectl did not answer within 1 s"' sh "$out"
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung resolvectl is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
+
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$tmp/hangbin:$PATH" "$lsw" doctor 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "doctor returns promptly when dkms hangs" test "$rc" = 2
+check "doctor reports that dkms did not answer" sh -c \
+	'printf "%s\n" "$1" | grep -qF "dkms did not answer within 1 s"' sh "$out"
+check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 13
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung dkms is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
+
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$tmp/hangbin:$PATH" "$lsw" doctor --json 2>/dev/null)
+check "doctor --json reports the timeout too" sh -c '
+	printf "%s\n" "$1" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+s = [c for c in d[\"checks\"] if c[\"name\"] == \"dkms\"][0]
+assert \"did not answer within 1 s\" in s[\"detail\"], s[\"detail\"]
+"' sh "$out"
+
+# ---- a helper that floods stdout, and one that answers slowly --------
+#
+# Captured output is capped at 4 MiB, so a helper that never stops printing
+# is killed with its process group and reported instead of growing memory or
+# waiting for the timeout.  A helper that keeps printing within the cap is
+# still held to the deadline, and a large answer under the cap is kept.
+
+mkdir -p "$tmp/floodbin" "$tmp/slowbin" "$tmp/bigbin"
+cat > "$tmp/floodbin/dkms" <<'EOF'
+#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! >> "$LSW_TEST_LOG.flood.pids"
+exec yes flood
+EOF
+cat > "$tmp/slowbin/dkms" <<'EOF'
+#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! >> "$LSW_TEST_LOG.slow.pids"
+while :; do
+	printf 'still answering\n'
+	sleep 0.05
+done
+EOF
+bju_version=$("$lsw" version | sed -n 's/^bju //p')
+cat > "$tmp/bigbin/dkms" <<EOF
+#!/bin/sh
+head -c 1048576 /dev/zero | tr '\000' x
+echo
+echo "lsw/$bju_version, $(uname -r), x86_64: installed"
+EOF
+chmod 755 "$tmp/floodbin/dkms" "$tmp/slowbin/dkms" "$tmp/bigbin/dkms"
+
+: > "$tmp/log.flood.pids"
+start=$(date +%s%N)
+out=$(timeout 5 bash -c 'ulimit -v 131072; exec env LSW_TOOL_TIMEOUT=3 PATH="$1:$PATH" "$2" doctor' \
+	sh "$tmp/floodbin" "$lsw" 2>"$tmp/flood.err")
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+printf '%s\n' "$out" > "$tmp/flood.out"
+check "doctor returns when a helper floods stdout" test "$rc" = 2
+check "and reports that dkms printed too much output" sh -c \
+	'grep -qF "dkms printed too much output" "$1"' sh "$tmp/flood.out"
+check "with a clear error that names the limit" sh -c \
+	'grep -qF "too much output (limit 4194304 bytes)" "$1"' sh "$tmp/flood.err"
+check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 13
+check "without running out of memory" sh -c \
+	'! grep -qiF "out of memory" "$1" && ! grep -qiF "out of memory" "$2"' \
+	sh "$tmp/flood.out" "$tmp/flood.err"
+check "and does not wait for the helper timeout" test "$elapsed_ms" -lt 2000
+check "the flooded dkms and its child are killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.flood.pids"
+
+: > "$tmp/log.slow.pids"
+start=$(date +%s%N)
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$tmp/slowbin:$PATH" "$lsw" doctor 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "doctor still times out a helper that prints slowly" test "$rc" = 2
+check "and says dkms did not answer" sh -c \
+	'printf "%s\n" "$1" | grep -qF "dkms did not answer within 1 s"' sh "$out"
+check "without waiting past the deadline" test "$elapsed_ms" -lt 3000
+check "the slowly printing dkms and its child are killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.slow.pids"
+
+out=$(timeout 5 env PATH="$tmp/bigbin:$PATH" "$lsw" doctor 2>"$tmp/big.err")
+rc=$?
+check "doctor accepts a large answer under the output cap" test "$rc" = 2
+check "and keeps what it printed" sh -c \
+	'printf "%s\n" "$1" | grep -q "ok *dkms: lsw/"' sh "$out"
+check "without saying it was too much output" sh -c \
+	'! grep -qF "too much output" "$1"' sh "$tmp/big.err"
+
 # ---- Secure Boot and the signature of the module --------------------
 
 # doctor reads the EFI variables, the tree of modules, the lockdown file and
@@ -349,6 +486,23 @@ sig_enforce N
 module_file unsigned
 check "without Secure Boot a signature is not needed" \
 	signing_is ok "Secure Boot is off, so lsw.ko need not be signed"
+
+mkdir -p "$tmp/hangmodinfo"
+cp "$tmp/sleepy-tool" "$tmp/hangmodinfo/modinfo"
+chmod 755 "$tmp/hangmodinfo/modinfo"
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+check "without Secure Boot a hung modinfo is reported, not hidden" sh -c '
+	out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$2:$PATH" "$1" doctor 2>&1)
+	[ "$(printf "%s\n" "$out" | wc -l)" = 13 ] &&
+	printf "%s\n" "$out" | grep -qF "ok   signing: Secure Boot is off, so lsw.ko need not be signed (modinfo did not answer within 1 s)"' sh "$lsw" "$tmp/hangmodinfo"
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung modinfo is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
 
 rm -f "$module"
 check "and a missing module is said, even then" \

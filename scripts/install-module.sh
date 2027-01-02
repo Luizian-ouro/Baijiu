@@ -30,6 +30,9 @@ if [ -n "$LSW_TARGET" ]; then
 	ln -sfn "$PREFIX/current/bin/lsw-session" "$DESTDIR/usr/bin/lsw-session"
 fi
 install -D -m 644 "$top/packaging/lsw-session@.service" "$DESTDIR/usr/lib/systemd/user/lsw-session@.service"
+install -D -m 644 "$top/packaging/lsw-net-reconcile.service" "$DESTDIR/usr/lib/systemd/system/lsw-net-reconcile.service"
+install -d "$DESTDIR/usr/lib/systemd/system/sysinit.target.wants"
+ln -sfn ../lsw-net-reconcile.service "$DESTDIR/usr/lib/systemd/system/sysinit.target.wants/lsw-net-reconcile.service"
 install -D -m 644 "$top/packaging/modules-load.conf" "$DESTDIR/usr/lib/modules-load.d/lsw.conf"
 install -D -m 644 "$top/packaging/bju.desktop" "$DESTDIR/usr/share/applications/bju.desktop"
 # Steam looks there for compatibility tools

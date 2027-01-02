@@ -25,6 +25,7 @@ command -v dkms >/dev/null && check "built by DKMS" sh -c 'dkms status lsw | gre
 check "loaded" grep -q '^lsw ' /proc/modules
 check "loads at boot" grep -qx lsw /usr/lib/modules-load.d/lsw.conf
 check "session unit" test -f /usr/lib/systemd/user/lsw-session@.service
+check "boot resolver cleanup unit" test -L /usr/lib/systemd/system/sysinit.target.wants/lsw-net-reconcile.service
 check "session command" sh -c '[ "$(readlink /usr/bin/lsw-session)" = /opt/lsw/current/bin/lsw-session ]'
 check "the command is a link" sh -c '[ "$(readlink /usr/bin/lsw)" = /opt/lsw/current/bin/lsw ]'
 check "the command is in its version" sh -c 'v=$(cat "$1/VERSION"); test -x "/opt/lsw/$v/bin/lsw"' sh "$top"
@@ -66,7 +67,7 @@ sleep 2
 
 check "uninstall.sh" "$top/scripts/uninstall.sh"
 check "module unloaded" sh -c '! grep -q "^lsw " /proc/modules'
-check "nothing left behind" sh -c '! ls -d /usr/bin/bju /usr/bin/bju-session /usr/bin/lsw /usr/bin/lsw-session /opt/lsw /usr/src/lsw-* /usr/lib/modules-load.d/lsw.conf /usr/share/applications/bju.desktop /usr/share/applications/lsw.desktop /usr/lib/systemd/user/lsw-session@.service /usr/share/steam/compatibilitytools.d/lsw 2>/dev/null &&
+check "nothing left behind" sh -c '! ls -d /usr/bin/bju /usr/bin/bju-session /usr/bin/lsw /usr/bin/lsw-session /opt/lsw /usr/src/lsw-* /usr/lib/modules-load.d/lsw.conf /usr/share/applications/bju.desktop /usr/share/applications/lsw.desktop /usr/lib/systemd/user/lsw-session@.service /usr/lib/systemd/system/lsw-net-reconcile.service /usr/lib/systemd/system/sysinit.target.wants/lsw-net-reconcile.service /usr/share/steam/compatibilitytools.d/lsw 2>/dev/null &&
 	! find /lib/modules -name "lsw.ko*" | grep .'
 check "/opt/lsw is empty or gone" sh -c '[ ! -d /opt/lsw ] || ! find /opt/lsw -mindepth 1 | grep .'
 check "user data is kept" test -d /home/winuser/.local/share/lsw/prefix/drive_c

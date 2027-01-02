@@ -16,8 +16,9 @@ two places: `packaging/arch` holds a PKGBUILD that splits `baijiu` and
 `baijiu-dkms`, with the module through DKMS, and `debian/` holds the same two
 packages for Debian.  Both build from one staged install, which the repository
 already carries — `scripts/install-user.sh`, `scripts/install-module.sh`,
-`packaging/dkms.conf.in`, `packaging/bju.desktop` and
-`packaging/lsw-session@.service` — and both take `DESTDIR`, which is how they
+`packaging/dkms.conf.in`, `packaging/bju.desktop`,
+`packaging/lsw-session@.service` and `packaging/lsw-net-reconcile.service` — and
+both take `DESTDIR`, which is how they
 build into a package without root and without touching the machine they build
 on.
 

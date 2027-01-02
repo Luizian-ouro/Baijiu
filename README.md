@@ -421,6 +421,9 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_WINED3D=1` | Direct3D on OpenGL (Wine's) instead of Vulkan |
 | `LSW_SESSION=0` | do not join the session of the prefix |
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
+| `LSW_NET_TOOL_TIMEOUT=SECONDS` | the overall deadline (default 30 s) for the resolver helpers (`resolvectl`, `resolvconf`) of one `bju-net dns` change; for tests |
+| `LSW_NET_SCAN_ROOT=DIR` | for tests: scan `/run/lsw`, `/run/user` and `/tmp` below `DIR` with the test user as their owner; ignored by a setcap `bju-net` |
+| `LSW_TOOL_TIMEOUT=SECONDS` | the deadline (default 10 s) for helpers captured by `bju` (`net status`, `doctor`, package and checksum queries, `trace`); their output is capped at 4 MiB and a helper that runs too long or prints too much is killed; `net status` and the `doctor` checks whose answer depends on a tool report a timeout in their output; for tests |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
 | `LSW_OS_RELEASE=/path/to/os-release` | `bju install` reads this file instead of `/etc/os-release`; for tests that fake a distribution |
 
@@ -533,7 +536,11 @@ sudo setcap cap_net_admin,cap_net_raw,cap_bpf+ep /opt/lsw/current/bin/bju-net
 `sudo make install NET_GROUP=lsw-net` does the last two, and later versions keep it. **Members of the group,
 and every Windows program that they run, can then read and change the traffic of this machine and send it where they
 want**, as anybody can who installs a VPN client or a packet filter. They can't change the interfaces that Linux has
-itself. Name servers that a VPN brings along are used where systemd-resolved is in charge of them.
+itself. Name servers that a VPN brings along are applied through systemd-resolved's `resolvectl`, openresolv's
+`resolvconf`, or a marked block of `/etc/resolv.conf`; one deadline bounds all the helpers of a change, and
+a helper that does not finish is killed. The marked block is removed when the last adapter goes and at boot
+by `lsw-net-reconcile.service` (or `bju-net dns --reconcile`) when the volatile records did not survive a
+reboot, and leaves files with live records or no block of ours alone. State that is unreadable or malformed is treated as uncertainty, so the block stays; so is a cross-uid scan base that is a symbolic link, cannot be opened or inspected, or has the wrong owner or unsafe permissions, and so is a child directory owned by the uid it should belong to that is a symbolic link, cannot be opened or inspected, or has unsafe permissions. A child directory owned by another uid is skipped as a squatter instead of making the state uncertain. When it goes on to remove a block with no live or uncertain records, a symbolic link holding one of its own blocks or a block without its end is refused with a nonzero status that fails the unit. `bju net status` reads the same state and resolver files without following a symbolic link, blocking on a FIFO or reading an oversized file, and reports unsafe or unreadable ones as untrusted.
 
 WireGuard for Windows and its own driver work, too, with the encryption and the sockets in the driver as on Windows, and so does OpenVPN's
 for data channel offload, which is several times as fast as OpenVPN with TAP. (On Linux, the WireGuard
