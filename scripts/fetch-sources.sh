@@ -60,6 +60,10 @@ if [ -z "$LSW_NO_ADDONS" ]; then
 	addon "$ICONS_RAW/LICENSE.md" "$ICONS_LICENSE_SHA" LICENSE.uno-fonts
 fi
 
+# The roots that vouch for signed programs are not an addon; fetch them with
+# LSW_NO_ADDONS as well.
+"$me/fetch-signing-roots.sh"
+
 # What a tree of ours is: the pins and the patches, and nothing else.
 series() {	# tarball patches
 	{ echo "$1"; cat "$2"/*.patch 2>/dev/null; } | sha256sum | cut -d' ' -f1

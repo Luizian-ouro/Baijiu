@@ -104,6 +104,14 @@ done
 unpack "${GECKO32##*/}" gecko
 unpack "${GECKO64##*/}" gecko
 
+# remove copies from an earlier install, so a reinstall without a store does not keep them
+rm -f "$root/share/wine/signing-roots.sst" "$root/share/wine/LICENSE.signing-roots"
+# without it, only the roots of the distribution vouch for signed programs, which are for web sites
+if [ -f "$SRC/dl/signing-roots.sst" ]; then
+	install -m 644 "$SRC/dl/signing-roots.sst" "$root/share/wine/"
+	install -m 644 "$top/scripts/CDLA-Permissive-2.0.txt" "$root/share/wine/LICENSE.signing-roots"
+fi
+
 # Programs expect the fonts of Windows, and some open the files by name.  A
 # prefix gets a copy of what is in this directory.
 fonts() {	# Liberation font, name on Windows, files for regular, bold, italic and bold italic

@@ -115,8 +115,8 @@ endif
 
 # drivers that check signatures
 ifneq ($(and $(wildcard $(WINESRC)/dlls/ci/ci.spec),$(wildcard $(WINEOBJ)/Makefile)),)
-CONSOLE += ci
-TARGETS += $(foreach a,32 64,$(O)/ci$(a).exe $(O)/testci$(a).sys) $(O)/ci/expected.txt
+CONSOLE += ci signing
+TARGETS += $(foreach a,32 64,$(O)/ci$(a).exe $(O)/signing$(a).exe $(O)/testci$(a).sys) $(O)/ci/expected.txt
 endif
 
 # drivers of audio devices need a library that mingw-w64 has only the header of
@@ -229,6 +229,7 @@ netfilter_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 netconfig_LIBS = -lws2_32 -ladvapi32 -liphlpapi -lsetupapi -lole32
 wsk_LIBS = -lws2_32 -ladvapi32 -liphlpapi
 ci_LIBS = -lcrypt32 -lwintrust -ladvapi32
+signing_LIBS = -lcrypt32 -lwintrust -ladvapi32
 callout_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -liphlpapi
 connections_LIBS = -lfwpuclnt -lws2_32 -lrpcrt4 -ladvapi32 -luser32
 streams_LIBS = -lfwpuclnt -lws2_32 -lmswsock -lrpcrt4 -ladvapi32
@@ -431,7 +432,7 @@ $(O)/testci32.sys: testci.c testci.h $(call CILIB,i386) | $(O)
 	$(CC32) $(CFLAGS) -I$(DDK32) $(DRVFLAGS)_DriverEntry@8 -o $@ $< $(call CILIB,i386) -lntoskrnl -lhal -lgcc
 $(O)/testci64.sys: testci.c testci.h $(call CILIB,x86_64) | $(O)
 	$(CC64) $(CFLAGS) -I$(DDK64) $(DRVFLAGS)DriverEntry -o $@ $< $(call CILIB,x86_64) -lntoskrnl -lhal -lgcc
-$(O)/ci/expected.txt: cifiles.py msix.py $(O)/args64.exe
+$(O)/ci/expected.txt: cifiles.py msix.py ../../scripts/signing-roots.py $(O)/args64.exe
 	python3 cifiles.py $(O)/args64.exe $(@D)
 
 $(O)/stor32.exe $(O)/stor64.exe: teststor.h isoimage.h
