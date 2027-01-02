@@ -18,6 +18,7 @@ mkdir -p "$HOME" "$LSW_ROOT/bin" "$LSW_ROOT/share/wine/mono" "$LSW_ROOT/share/wi
 cat > "$LSW_ROOT/bin/wine" <<'EOS'
 #!/bin/sh
 for a; do echo "arg=[$a]"; done
+case "${1##*/}" in fail.cmd) exit 7 ;; esac
 env | grep -E '^(WINE|PROTON_|LSW_|LC_|LD_LIBRARY_PATH|DXVK_|VKD3D_)'
 EOS
 chmod +x "$LSW_ROOT/bin/wine"
@@ -46,6 +47,32 @@ check_not() {	# name unwanted-pattern command...
 		echo "PASS $name"
 	fi
 }
+check_status() {	# name expected-status command...
+	local name=$1 want=$2 got
+	shift 2
+	"$@" > /dev/null 2>&1
+	got=$?
+	if [ "$got" = "$want" ]; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name: status $got, wanted $want"
+		status=1
+	fi
+}
+check_args() {	# name expected-lines command...
+	local name=$1 want=$2 out
+	shift 2
+	out=$("$@" 2>&1)
+	out=$(grep '^arg=\[' <<< "$out")
+	if [ "$out" = "$want" ]; then
+		echo "PASS $name"
+	else
+		echo "FAIL $name: arguments do not match"
+		printf '%s\n' "$want" | sed 's/^/     want: /'
+		printf '%s\n' "${out:-<none>}" | sed 's/^/      got: /'
+		status=1
+	fi
+}
 
 steam=$HOME/.local/share/Steam
 library="$tmp/my games"
@@ -53,6 +80,65 @@ eac="$library/steamapps/common/Proton EasyAntiCheat Runtime"
 be="$steam/steamapps/common/Proton BattlEye Runtime"
 
 check "arguments" 'arg=[a "b" c]' "$lsw" --exe prog.exe 'a "b" c'
+
+# scripts, installers and links go to Wine with their arguments; other files fail
+printf '@echo off\n' > "$tmp/script.CMD"
+printf 'text\n' > "$tmp/readme.txt"
+printf 'text\n' > "$tmp/fail.cmd"
+check "script" "arg=[$tmp/script.CMD]" "$lsw" "$tmp/script.CMD" "a b"
+check "arguments of a script" "arg=[a b]" "$lsw" "$tmp/script.CMD" "a b"
+check "prefix of a script" "WINEPREFIX=$HOME/.local/share/lsw/prefixes/default" "$lsw" "$tmp/script.CMD" "a b"
+check "chosen prefix of a script" "WINEPREFIX=$tmp/p" env LSW_PREFIX="$tmp/p" "$lsw" "$tmp/script.CMD"
+check_status "status of a script" 7 "$lsw" "$tmp/fail.cmd" "a b"
+for ext in bat cmd msi vbs vbe js jse wsf lnk BAT CMD MSI VBS VBE JS JSE WSF LNK; do
+	printf 'script\n' > "$tmp/script.$ext"
+	check "extension .$ext" "arg=[$tmp/script.$ext]" "$lsw" "$tmp/script.$ext"
+done
+# a PE image keeps its own path when its name has a script extension
+{
+	printf 'MZ'
+	dd if=/dev/zero bs=1 count=58 2>/dev/null
+	printf '\100\000\000\000'
+	printf 'PE\000\000\144\206'
+	dd if=/dev/zero bs=1 count=16 2>/dev/null
+	printf '\000\040'
+} > "$tmp/program.dll.cmd"
+dos=$(realpath "$tmp/program.dll.cmd" | sed 's,/,\\,g')
+check "PE with a script extension runs as a DLL" 'arg=[C:\windows\system32\rundll32.exe]' \
+	"$lsw" "$tmp/program.dll.cmd" Entry x
+check "PE path and entry point" "arg=[Z:$dos,Entry]" "$lsw" "$tmp/program.dll.cmd" Entry x
+check "arguments of a PE DLL with a script extension" "arg=[x]" "$lsw" "$tmp/program.dll.cmd" Entry x
+mkdir -p "$tmp/with space" "$tmp/dir.cmd" "$tmp/dir.vbs"
+printf 'script\n' > "$tmp/with space/run scripts.cmd"
+printf 'script\n' > "$tmp/dir.vbs/run.cmd"
+printf 'text\n' > "$tmp/dir.cmd/plain"
+printf 'text\n' > "$tmp/dir.vbs/run.txt"
+printf 'text\n' > "$tmp/script.cmd.txt"
+check "path with spaces" "arg=[$tmp/with space/run scripts.cmd]" "$lsw" "$tmp/with space/run scripts.cmd" x
+check "extension after a dotted directory" "arg=[$tmp/dir.vbs/run.cmd]" "$lsw" "$tmp/dir.vbs/run.cmd"
+check "extension of a directory does not count" "bju: $tmp/dir.cmd/plain is not a Windows program" "$lsw" "$tmp/dir.cmd/plain"
+check "dot in a directory is not an extension" "bju: $tmp/dir.vbs/run.txt is not a Windows program" "$lsw" "$tmp/dir.vbs/run.txt"
+check "later extension" "bju: $tmp/script.cmd.txt is not a Windows program" "$lsw" "$tmp/script.cmd.txt"
+check "something else" "bju: $tmp/readme.txt is not a Windows program" "$lsw" "$tmp/readme.txt"
+check_status "something else fails" 126 "$lsw" "$tmp/readme.txt"
+for ext in msix msixbundle appx appxbundle appinstaller MSIX; do
+	printf 'package\n' > "$tmp/package.$ext"
+	check "package .$ext" "arg=[$tmp/package.$ext]" "$lsw" "$tmp/package.$ext"
+done
+check "package uses start" "arg=[start]" "$lsw" "$tmp/package.msix" "ignored"
+check "package waits" "arg=[/wait]" "$lsw" "$tmp/package.msix" "ignored"
+check "package uses unix paths" "arg=[/unix]" "$lsw" "$tmp/package.msix" "ignored"
+check_args "package start arguments" \
+"arg=[start]
+arg=[/wait]
+arg=[/unix]
+arg=[$tmp/package.msix]" \
+	"$lsw" "$tmp/package.msix" "ignored"
+check_not "package arguments are ignored" "arg=\[ignored\]" "$lsw" "$tmp/package.msix" "ignored"
+check "usage names scripts" "       bju script.cmd [arguments]" "$lsw" --help
+check "usage names installer and link" "                               an installer (.msi) or a link (.lnk)" "$lsw" --help
+check "usage names packages" "       bju package.msix        an app package through its installer" "$lsw" --help
+
 check "default prefix" "WINEPREFIX=$HOME/.local/share/lsw/prefixes/default" "$lsw" wine x
 check "chosen prefix" "WINEPREFIX=$tmp/p" env LSW_PREFIX="$tmp/p" "$lsw" wine x
 check "UTF-8 in the C locale" "LC_CTYPE=C.UTF-8" "$lsw" wine x

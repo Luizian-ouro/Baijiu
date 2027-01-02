@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 /*
- * bju - run Windows programs and DLLs
+ * bju - run Windows programs, DLLs, scripts, installers and links
  *
  * lsw.ko starts this for every PE file that is executed, as
  *
@@ -6538,6 +6538,12 @@ static void usage(FILE *out)
 {
 	fprintf(out,
 		"usage: bju program.exe [arguments]\n"
+		"       bju script.cmd [arguments]\n"
+		"                               a script (.bat .cmd .vbs .vbe .js .jse .wsf),\n"
+		"                               an installer (.msi) or a link (.lnk)\n"
+		"       bju package.msix        an app package through its installer\n"
+		"                               (.msix .msixbundle .appx .appxbundle\n"
+		"                               .appinstaller)\n"
 		"       bju name [arguments]    a program that comes with Windows, e.g. bju cmd\n"
 		"       bju library.dll entry-point [arguments]\n"
 		"       bju status              what is installed and in use\n"
@@ -6594,17 +6600,30 @@ static void usage(FILE *out)
 		"                   although there is no such card\n");
 }
 
+static int has_extension(const char *name, const char *const *extensions)
+{
+	const char *extension = strrchr(name, '.');
+
+	for (; extension && *extensions; extensions++)
+		if (!strcasecmp(extension, *extensions))
+			return 1;
+	return 0;
+}
+
 /* packages of applications, which are opened with their installer */
 static int is_package(const char *name)
 {
-	static const char *const extensions[] = {".msix", ".msixbundle", ".appx", ".appxbundle", ".appinstaller"};
-	const char *extension = strrchr(name, '.');
-	size_t i;
+	static const char *const extensions[] = {".msix", ".msixbundle", ".appx", ".appxbundle", ".appinstaller", NULL};
 
-	for (i = 0; extension && i < sizeof(extensions) / sizeof(extensions[0]); i++)
-		if (!strcasecmp(extension, extensions[i]))
-			return 1;
-	return 0;
+	return has_extension(name, extensions);
+}
+
+/* scripts, installers and links, which Wine opens with the right program, and gives it the arguments */
+static int is_script(const char *name)
+{
+	static const char *const extensions[] = {".bat", ".cmd", ".msi", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".lnk", NULL};
+
+	return has_extension(name, extensions);
 }
 
 /* The services of the prefix, through Wine's sc; their state is Windows' own. */
@@ -7672,6 +7691,8 @@ int main(int argc, char **argv)
 
 			exec_wine(start);
 		}
+		if (is_script(cmd))
+			exec_wine(argv + 1);
 		die("%s is not a Windows program", cmd);
 	}
 	if (pe.characteristics & DLL_CHARACTERISTIC)
