@@ -63,7 +63,7 @@ mkdir -p "$HOME" "$LSW_ROOT/bin" "$LSW_ROOT/share/lsw" "$LSW_ROOT/share/wine/mon
 	"$tmp/prefix/drive_c/windows/syswow64"
 export LSW_PREFIX=$tmp/prefix
 # instead of Wine: what it would be given
-printf '#!/bin/sh\nfor a; do echo "arg=[$a]"; done\nenv\n' > "$LSW_ROOT/bin/wine"
+printf '#!/bin/sh\nfor a; do printf "arg=[%%s]\\n" "$a"; done\nenv\n' > "$LSW_ROOT/bin/wine"
 chmod 755 "$LSW_ROOT/bin/wine"
 # the two commands that a prefix gets
 printf 'MZ64' > "$LSW_ROOT/share/lsw/unix64.exe"

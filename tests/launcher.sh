@@ -17,7 +17,7 @@ mkdir -p "$HOME" "$LSW_ROOT/bin" "$LSW_ROOT/share/wine/mono" "$LSW_ROOT/share/wi
 # nothing else of it, which may be secret
 cat > "$LSW_ROOT/bin/wine" <<'EOS'
 #!/bin/sh
-for a; do echo "arg=[$a]"; done
+for a; do printf 'arg=[%s]\n' "$a"; done
 case "${1##*/}" in fail.cmd) exit 7 ;; esac
 env | grep -E '^(WINE|PROTON_|LSW_|LC_|LD_LIBRARY_PATH|DXVK_|VKD3D_)'
 EOS
@@ -201,7 +201,7 @@ for v in 9.0-4 11.0-1 12.0-1; do
 done
 check "bridge" "bridge:   of $library/steamapps/common/Proton 11.0-1" "$lsw" steam
 check "chosen bridge" "bridge:   of $p" env LSW_PROTON="$p" "$lsw" steam
-printf '#!/bin/sh\necho "wineserver $1"\n' > "$root/bin/wineserver"
+printf '#!/bin/sh\nprintf "wineserver %%s\\n" "$1"\n' > "$root/bin/wineserver"
 chmod +x "$root/bin/wineserver"
 check "starts through steam.exe" 'arg=[C:\windows\system32\steam.exe]' "$tool/proton" waitforexitandrun "$game/g.exe" 'a b'
 check "waits for others" "wineserver -w" "$tool/proton" waitforexitandrun "$game/g.exe"
