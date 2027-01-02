@@ -20,6 +20,9 @@
 #include <langinfo.h>
 #include <limits.h>
 #include <locale.h>
+#include <net/if.h>
+#include <poll.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -34,6 +37,7 @@
 #include <sys/un.h>
 #include <sys/utsname.h>
 #include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../include/uapi/lsw.h"
@@ -1097,24 +1101,107 @@ static int spawn_detached(char *const argv[])
 	return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
 
+#define CAPTURE_TIMEOUT 10
+#define CAPTURE_OUTPUT_MAX (1 << 22)
+
+/* Whether the last capture_tool() ran out of time or output, and the time limit. */
+static int capture_timed_out, capture_too_much, capture_timeout_used;
+
+static int capture_timeout(void)
+{
+	const char *value = getenv("LSW_TOOL_TIMEOUT");
+	char *end;
+	long seconds;
+
+	if (!value || !*value || strlen(value) >= 8)
+		return CAPTURE_TIMEOUT;
+	errno = 0;
+	seconds = strtol(value, &end, 10);
+	if (errno || *end || seconds < 1 || seconds > 3600)
+		return CAPTURE_TIMEOUT;
+	return (int)seconds;
+}
+
+static long long monotonic_ms(void)
+{
+	struct timespec now;
+
+	clock_gettime(CLOCK_MONOTONIC, &now);
+	return (long long)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void capture_append(char **text, size_t *size, const char *chunk, size_t n)
+{
+	char *grown = realloc(*text, *size + n + 1);
+
+	if (!grown)
+		die("out of memory");
+	memcpy(grown + *size, chunk, n);
+	*size += n;
+	grown[*size] = 0;
+	*text = grown;
+}
+
+enum capture_stop {
+	CAPTURE_STOP_NONE,
+	CAPTURE_STOP_TIMEOUT,
+	CAPTURE_STOP_OUTPUT,
+};
+
+/* Read what the pipe holds without waiting, up to @deadline and CAPTURE_OUTPUT_MAX. */
+static int capture_drain(int fd, char **text, size_t *size, int *eof, long long deadline)
+{
+	char chunk[4096];
+	ssize_t n;
+
+	for (;;) {
+		if (monotonic_ms() >= deadline)
+			return CAPTURE_STOP_TIMEOUT;
+		if (*eof)
+			return CAPTURE_STOP_NONE;
+		n = read(fd, chunk, sizeof(chunk));
+		if (n > 0) {
+			if ((size_t)n > CAPTURE_OUTPUT_MAX - *size)
+				return CAPTURE_STOP_OUTPUT;
+			capture_append(text, size, chunk, (size_t)n);
+		} else if (!n) {
+			*eof = 1;
+		} else if (errno == EINTR) {
+			continue;
+		} else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			return CAPTURE_STOP_NONE;
+		} else {
+			*eof = 1;
+		}
+	}
+}
+
 /*
  * What a program prints, with @status set to its exit status.  Without
  * @merge_stderr its standard error is left alone, so that a warning reaches
  * the user where it belongs; a parsed query must never merge it in, or a
  * package manager that warns on a successful query would have its warning
  * parsed as the answer.
+ *
+ * A helper that does not finish in time is killed with its process group and
+ * reaped, so that a wedged resolver, package manager or firmware tool cannot
+ * hold a command for ever.  LSW_TOOL_TIMEOUT lowers the bound for a test.
  */
 static char *capture_tool_streams(char *const argv[], int *status, int merge_stderr)
 {
-	char chunk[4096], *text = NULL;
+	char *text = NULL;
 	size_t size = 0;
-	ssize_t n;
-	int fds[2], wait_status;
-	pid_t pid, reaped;
+	int fds[2], child_status = -1, timeout = capture_timeout();
+	int exited = 0, eof = 0, timed_out = 0, too_much = 0;
+	long long deadline;
+	pid_t pid;
 
+	capture_timed_out = 0;
+	capture_too_much = 0;
+	capture_timeout_used = timeout;
 	if (status)
 		*status = -1;
-	if (pipe(fds))
+	if (pipe2(fds, O_CLOEXEC))
 		return NULL;
 	pid = fork();
 	if (pid < 0) {
@@ -1123,35 +1210,90 @@ static char *capture_tool_streams(char *const argv[], int *status, int merge_std
 		return NULL;
 	}
 	if (!pid) {
-		dup2(fds[1], 1);
+		setpgid(0, 0);
+		dup2(fds[1], STDOUT_FILENO);
 		if (merge_stderr)
-			dup2(fds[1], 2);
+			dup2(fds[1], STDERR_FILENO);
 		close(fds[0]);
-		close(fds[1]);
+		if (fds[1] != STDOUT_FILENO)
+			close(fds[1]);
 		execvp(argv[0], argv);
 		_exit(127);
 	}
+	setpgid(pid, pid);
 	close(fds[1]);
+	fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL) | O_NONBLOCK);
+	deadline = monotonic_ms() + (long long)timeout * 1000;
 	for (;;) {
-		n = read(fds[0], chunk, sizeof(chunk));
-		if (n > 0) {
-			text = realloc(text, size + n + 1);
-			if (!text)
-				die("out of memory");
-			memcpy(text + size, chunk, n);
-			size += n;
-		} else if (n < 0 && errno == EINTR) {
-			continue;
-		} else {
+		long long now, left;
+		int slice, stop;
+
+		stop = capture_drain(fds[0], &text, &size, &eof, deadline);
+		if (stop == CAPTURE_STOP_TIMEOUT) {
+			timed_out = 1;
 			break;
+		}
+		if (stop == CAPTURE_STOP_OUTPUT) {
+			too_much = 1;
+			break;
+		}
+		if (!exited) {
+			pid_t done = waitpid(pid, &child_status, WNOHANG);
+
+			if (done == pid) {
+				exited = 1;
+				/* reap what the pipe holds before the deadline ends the read */
+				stop = capture_drain(fds[0], &text, &size, &eof, LLONG_MAX);
+				if (stop == CAPTURE_STOP_OUTPUT)
+					too_much = 1;
+				break;
+			}
+			if (done == -1 && errno == EINTR)
+				continue;
+			if (done == -1) {
+				child_status = -1;
+				exited = 1;
+				break;
+			}
+		}
+		now = monotonic_ms();
+		left = deadline - now;
+		if (left < 0)
+			left = 0;
+		slice = left > 50 ? 50 : (int)left;
+		if (!eof) {
+			struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
+
+			poll(&pfd, 1, slice);
+		} else {
+			struct timespec tick = { slice / 1000, (slice % 1000) * 1000000L };
+
+			nanosleep(&tick, NULL);
+		}
+	}
+	if (timed_out || too_much) {
+		if (timed_out)
+			capture_timed_out = 1;
+		else
+			capture_too_much = 1;
+		kill(-pid, SIGKILL);
+		if (!exited) {
+			kill(pid, SIGKILL);
+			while (waitpid(pid, &child_status, 0) == -1 && errno == EINTR);
 		}
 	}
 	close(fds[0]);
-	do
-		reaped = waitpid(pid, &wait_status, 0);
-	while (reaped < 0 && errno == EINTR);
-	if (reaped == pid && status)
-		*status = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : -1;
+	if (timed_out || too_much) {
+		free(text);
+		text = NULL;
+		size = 0;
+	}
+	if (too_much)
+		fprintf(stderr, "bju: %s printed too much output (limit %d bytes); killed\n",
+		        argv[0], CAPTURE_OUTPUT_MAX);
+	if (status)
+		*status = !timed_out && !too_much && exited && WIFEXITED(child_status)
+		          ? WEXITSTATUS(child_status) : -1;
 	if (!text)
 		text = calloc(1, 1);
 	if (!text)
@@ -1826,7 +1968,9 @@ static void net_interfaces(void)
 			printf("  %s mtu %s", entry->d_name, mtu);
 			out = capture_tool((char *[]){ "ip", "-o", "addr", "show", "dev",
 						       entry->d_name, NULL }, NULL);
-			{
+			if (capture_timed_out) {
+				printf(" (ip did not answer within %d s)", capture_timeout_used);
+			} else {
 				char *save = NULL, *token = strtok_r(out, " \t\n", &save);
 
 				while (token) {
@@ -1855,9 +1999,15 @@ static void net_interfaces(void)
 static void net_routes(void)
 {
 	char *out = capture_tool((char *[]){ "ip", "-o", "route", "show", NULL }, NULL);
-	char *save = NULL, *line = strtok_r(out, "\n", &save);
+	char *save = NULL, *line;
 	int found = 0;
 
+	if (capture_timed_out) {
+		printf("  (ip did not answer within %d s)\n", capture_timeout_used);
+		free(out);
+		return;
+	}
+	line = strtok_r(out, "\n", &save);
 	while (line) {
 		if (strstr(line, "dev lsw") || strstr(line, "proto 76")) {
 			/* the name of the interface is not part of what a reader of this needs */
@@ -1879,38 +2029,321 @@ static const char *const resolvconf_candidates[] = {
 	"/usr/sbin/resolvconf", "/sbin/resolvconf", "/usr/bin/resolvconf", NULL
 };
 
-/* Where lsw-net records what an adapter wants, if any helper has run. */
-static int net_state_dir(char *out, size_t size)
+#define NET_RECORD_MAX	16384
+#define NET_FILE_MAX	(1 << 22)
+
+enum net_record_status {
+	NET_RECORD_MISSING,
+	NET_RECORD_VALID,
+	NET_RECORD_INVALID,
+};
+
+struct net_record {
+	char mechanism[32];
+	int applied;
+	char servers[NET_DNS_TEXT];
+	char search[NET_DNS_TEXT];
+	char reason[512];
+};
+
+struct net_adapter {
+	char name[IF_NAMESIZE];
+	struct net_record record;
+};
+
+enum net_state_status {
+	NET_STATE_NONE,
+	NET_STATE_RECORDS,
+	NET_STATE_UNCERTAIN,
+};
+
+struct net_state_info {
+	enum net_state_status status;
+	int uncertain;
+	int owned;
+	int used_count;
+	char used[4][32];
+	int count;
+	char path[PATH_MAX];
+	char unsafe_path[PATH_MAX];
+	struct net_adapter *adapters;
+};
+
+static int net_valid_iface_name(const char *name)
+{
+	size_t i, len = strlen(name);
+
+	if (!len || len >= IF_NAMESIZE || strncmp(name, PREFIX, strlen(PREFIX)) ||
+	    strstr(name, ".."))
+		return 0;
+	for (i = 0; i < len; i++)
+		if (!isalnum((unsigned char)name[i]) && name[i] != '_' && name[i] != '-' &&
+		    name[i] != '.')
+			return 0;
+	return 1;
+}
+
+/* The same exact record language that lsw-net writes and checks: every key once, a known
+ * mechanism and applied as 0 or 1, and every line ended by a newline. */
+static int net_record_parse(const char *text, size_t size, struct net_record *record)
+{
+	const char *p = text, *end = text + size;
+	unsigned seen = 0;
+
+	memset(record, 0, sizeof(*record));
+	if (!size || text[size - 1] != '\n')
+		return 0;
+	while (p < end) {
+		const char *nl = memchr(p, '\n', (size_t)(end - p));
+		size_t len;
+
+		if (!nl)
+			return 0;
+		len = (size_t)(nl - p);
+		if (!len)
+			return 0;
+		if (len > 10 && !memcmp(p, "mechanism=", 10)) {
+			const char *value = p + 10;
+			size_t vlen = len - 10;
+
+			if (seen & 1)
+				return 0;
+			seen |= 1;
+			if (!((vlen == 4 && !memcmp(value, "none", 4)) ||
+			      (vlen == 10 && !memcmp(value, "resolvectl", 10)) ||
+			      (vlen == 10 && !memcmp(value, "resolvconf", 10)) ||
+			      (vlen == 11 && !memcmp(value, "resolv.conf", 11))))
+				return 0;
+			snprintf(record->mechanism, sizeof(record->mechanism), "%.*s", (int)vlen,
+			         value);
+		} else if (len >= 8 && !memcmp(p, "applied=", 8)) {
+			if (seen & 2)
+				return 0;
+			seen |= 2;
+			if (len != 9 || (p[8] != '0' && p[8] != '1'))
+				return 0;
+			record->applied = p[8] - '0';
+		} else if (len >= 8 && !memcmp(p, "servers=", 8)) {
+			size_t vlen = len - 8, max = sizeof(record->servers) - 1;
+
+			if (seen & 4)
+				return 0;
+			seen |= 4;
+			snprintf(record->servers, sizeof(record->servers), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 8);
+		} else if (len >= 7 && !memcmp(p, "search=", 7)) {
+			size_t vlen = len - 7, max = sizeof(record->search) - 1;
+
+			if (seen & 8)
+				return 0;
+			seen |= 8;
+			snprintf(record->search, sizeof(record->search), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 7);
+		} else if (len >= 7 && !memcmp(p, "reason=", 7)) {
+			size_t vlen = len - 7, max = sizeof(record->reason) - 1;
+
+			if (seen & 16)
+				return 0;
+			seen |= 16;
+			snprintf(record->reason, sizeof(record->reason), "%.*s",
+			         (int)(vlen < max ? vlen : max), p + 7);
+		} else {
+			return 0;
+		}
+		p = nl + 1;
+	}
+	return seen == 31;
+}
+
+/* Reads one record without following a symbolic link, blocking on a FIFO or reading an
+ * unbounded file, and only from a regular file of @owner that others cannot write. */
+static enum net_record_status net_record_read_at(int dirfd, const char *name, uid_t owner,
+                                                 struct net_record *record)
+{
+	char *text = NULL;
+	struct stat st;
+	size_t done = 0;
+	ssize_t got;
+	int fd, ret = NET_RECORD_INVALID;
+
+	memset(record, 0, sizeof(*record));
+	fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	if (fd == -1)
+		return errno == ENOENT ? NET_RECORD_MISSING : NET_RECORD_INVALID;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0 ||
+	    st.st_size > NET_RECORD_MAX || st.st_uid != owner || (st.st_mode & 0022)) {
+		close(fd);
+		return NET_RECORD_INVALID;
+	}
+	if (!(text = malloc((size_t)st.st_size + 1))) {
+		close(fd);
+		return NET_RECORD_INVALID;
+	}
+	while (done < (size_t)st.st_size) {
+		got = read(fd, text + done, (size_t)st.st_size - done);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got <= 0)
+			break;
+		done += (size_t)got;
+	}
+	close(fd);
+	if (done == (size_t)st.st_size && net_record_parse(text, done, record))
+		ret = NET_RECORD_VALID;
+	free(text);
+	return ret;
+}
+
+static int net_open_state_dir(const char *path, int *out_fd)
+{
+	struct stat st;
+	int fd;
+
+	if ((fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return errno == ENOENT ? 0 : -1;
+	if (fstat(fd, &st) || st.st_uid != geteuid() || (st.st_mode & 0022)) {
+		close(fd);
+		return -1;
+	}
+	*out_fd = fd;
+	return 1;
+}
+
+/* Where lsw-net records what an adapter wants, if any helper has run, opened without following
+ * a symbolic link and only when it is a safe directory of ours.  Returns 1 with an open fd, 0
+ * when none exists, and -1 when the path exists but cannot be trusted. */
+static int net_state_open(char *path, size_t size, int *out_fd)
 {
 	const char *value = getenv("LSW_NET_STATE_DIR"), *runtime;
-	char path[PATH_MAX];
-	struct stat st;
+	char candidate[PATH_MAX];
+	int ret;
 
+	*out_fd = -1;
 	if (value) {
 		if (value[0] != '/' || strlen(value) >= size)
 			return 0;
-		snprintf(out, size, "%s", value);
-		return !stat(out, &st) && S_ISDIR(st.st_mode);
+		snprintf(path, size, "%s", value);
+		return net_open_state_dir(path, out_fd);
 	}
-	snprintf(path, sizeof(path), "/run/lsw/%u/net-dns", (unsigned)getuid());
-	if (!stat(path, &st) && S_ISDIR(st.st_mode)) {
-		snprintf(out, size, "%s", path);
-		return 1;
-	}
+	snprintf(candidate, sizeof(candidate), "/run/lsw/%u/net-dns", (unsigned)getuid());
+	snprintf(path, size, "%s", candidate);
+	if ((ret = net_open_state_dir(candidate, out_fd)))
+		return ret;
 	runtime = getenv("XDG_RUNTIME_DIR");
 	if (runtime && runtime[0] == '/') {
-		snprintf(path, sizeof(path), "%s/lsw/net-dns", runtime);
-		if (!stat(path, &st) && S_ISDIR(st.st_mode)) {
-			snprintf(out, size, "%s", path);
-			return 1;
+		snprintf(candidate, sizeof(candidate), "%s/lsw/net-dns", runtime);
+		snprintf(path, size, "%s", candidate);
+		if ((ret = net_open_state_dir(candidate, out_fd)))
+			return ret;
+	}
+	snprintf(candidate, sizeof(candidate), "/tmp/lsw-net-dns-%u", (unsigned)getuid());
+	snprintf(path, size, "%s", candidate);
+	return net_open_state_dir(candidate, out_fd);
+}
+
+static void net_set_unsafe_path(struct net_state_info *info, const char *name)
+{
+	size_t used = strlen(info->path), len;
+
+	if (used >= sizeof(info->unsafe_path))
+		used = sizeof(info->unsafe_path) - 1;
+	memcpy(info->unsafe_path, info->path, used);
+	if (name && used < sizeof(info->unsafe_path) - 1) {
+		info->unsafe_path[used++] = '/';
+		len = strlen(name);
+		if (len > sizeof(info->unsafe_path) - 1 - used)
+			len = sizeof(info->unsafe_path) - 1 - used;
+		memcpy(info->unsafe_path + used, name, len);
+		used += len;
+	}
+	info->unsafe_path[used] = 0;
+}
+
+static void net_state_scan(struct net_state_info *info)
+{
+	DIR *dir;
+	struct dirent *entry;
+	int fd, ret;
+
+	memset(info, 0, sizeof(*info));
+	ret = net_state_open(info->path, sizeof(info->path), &fd);
+	if (ret == 0) {
+		info->status = NET_STATE_NONE;
+		return;
+	}
+	if (ret < 0) {
+		info->status = NET_STATE_UNCERTAIN;
+		info->uncertain = 1;
+		net_set_unsafe_path(info, NULL);
+		return;
+	}
+	if (!(info->adapters = calloc(64, sizeof(*info->adapters)))) {
+		close(fd);
+		info->status = NET_STATE_UNCERTAIN;
+		info->uncertain = 1;
+		net_set_unsafe_path(info, NULL);
+		return;
+	}
+	if (!(dir = fdopendir(fd))) {
+		close(fd);
+		info->status = NET_STATE_UNCERTAIN;
+		info->uncertain = 1;
+		net_set_unsafe_path(info, NULL);
+		return;
+	}
+	for (;;) {
+		struct net_record record;
+		const char *name;
+		enum net_record_status record_status;
+
+		errno = 0;
+		entry = readdir(dir);
+		if (!entry) {
+			if (errno) {
+				info->uncertain = 1;
+				net_set_unsafe_path(info, NULL);
+			}
+			break;
+		}
+		name = entry->d_name;
+		if (strncmp(name, "if-", 3))
+			continue;
+		if (!net_valid_iface_name(name + 3)) {
+			info->uncertain = 1;
+			net_set_unsafe_path(info, name);
+			continue;
+		}
+		record_status = net_record_read_at(dirfd(dir), name, geteuid(), &record);
+		if (record_status == NET_RECORD_MISSING)
+			continue;
+		if (record_status == NET_RECORD_INVALID) {
+			info->uncertain = 1;
+			net_set_unsafe_path(info, name);
+			continue;
+		}
+		info->status = NET_STATE_RECORDS;
+		if (record.applied) {
+			int i;
+
+			if (!strcmp(record.mechanism, "resolv.conf"))
+				info->owned = 1;
+			for (i = 0; i < info->used_count; i++)
+				if (!strcmp(info->used[i], record.mechanism))
+					break;
+			if (i == info->used_count && info->used_count < 4)
+				snprintf(info->used[info->used_count++], sizeof(info->used[0]),
+				         "%s", record.mechanism);
+		}
+		if (info->count < 64) {
+			snprintf(info->adapters[info->count].name,
+			         sizeof(info->adapters[info->count].name), "%s", name + 3);
+			info->adapters[info->count].record = record;
+			info->count++;
 		}
 	}
-	snprintf(path, sizeof(path), "/tmp/lsw-net-dns-%u", (unsigned)getuid());
-	if (!stat(path, &st) && S_ISDIR(st.st_mode) && st.st_uid == getuid()) {
-		snprintf(out, size, "%s", path);
-		return 1;
-	}
-	return 0;
+	closedir(dir);
+	if (info->uncertain && info->status == NET_STATE_NONE)
+		info->status = NET_STATE_UNCERTAIN;
 }
 
 /* Like lsw-net, but without creating anything. */
@@ -1978,25 +2411,130 @@ static void net_resolv_conf_path(char *out, size_t size)
 		snprintf(out, size, "/etc/resolv.conf");
 }
 
-/* lsw-net can write a marked block only into a regular file whose directory it may change. */
-static int net_resolv_conf_writable(char *out, size_t size)
+static void net_split_path(const char *path, char *dir, size_t dir_size, char *base,
+                           size_t base_size)
 {
-	char copy[PATH_MAX], dir[PATH_MAX], *slash;
-	struct stat st;
+	char copy[PATH_MAX], *slash;
 
-	net_resolv_conf_path(out, size);
-	if (lstat(out, &st) || S_ISLNK(st.st_mode) || !S_ISREG(st.st_mode))
-		return 0;
-	if (access(out, W_OK))
-		return 0;
-	snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, out);
+	snprintf(copy, sizeof(copy), "%.*s", (int)sizeof(copy) - 1, path);
 	if ((slash = strrchr(copy, '/'))) {
 		*slash = 0;
-		snprintf(dir, sizeof(dir), "%.*s", (int)sizeof(dir) - 1, *copy ? copy : "/");
+		snprintf(dir, dir_size, "%.*s", (int)dir_size - 1, *copy ? copy : "/");
+		snprintf(base, base_size, "%.*s", (int)base_size - 1, slash + 1);
 	} else {
-		snprintf(dir, sizeof(dir), ".");
+		snprintf(dir, dir_size, ".");
+		snprintf(base, base_size, "%.*s", (int)base_size - 1, copy);
 	}
-	return !access(dir, W_OK);
+}
+
+static int net_dir_is_safe(const struct stat *st)
+{
+	if (st->st_uid != 0 && st->st_uid != geteuid())
+		return 0;
+	if (st->st_mode & S_IWGRP)
+		return 0;
+	if ((st->st_mode & S_IWOTH) && (!(st->st_mode & S_ISVTX) || st->st_uid != 0))
+		return 0;
+	return 1;
+}
+
+static int net_file_is_safe(const struct stat *st)
+{
+	if (st->st_uid != 0 && st->st_uid != geteuid())
+		return 0;
+	if (st->st_mode & (S_IWGRP | S_IWOTH))
+		return 0;
+	return 1;
+}
+
+/* Whether the resolver file has a line of the marked block of lsw-net.  status only reads it:
+ * taking it out takes the privileges of the helper, and "bju net status" is a report.  A FIFO,
+ * device, symbolic link, oversized file or file in an unsafe directory is not read: -1 means
+ * that whether it has a block cannot be told safely. */
+static int net_resolv_conf_block(char *out, size_t size)
+{
+	char dir[PATH_MAX], base[NAME_MAX + 1], *text = NULL;
+	struct stat st, dst;
+	size_t done = 0, i = 0;
+	ssize_t got;
+	int fd, dirfd, ret = 0;
+
+	net_resolv_conf_path(out, size);
+	net_split_path(out, dir, sizeof(dir), base, sizeof(base));
+	if (!base[0])
+		return -1;
+	if ((dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return errno == ENOENT ? 0 : -1;
+	if (fstat(dirfd, &dst) || !net_dir_is_safe(&dst)) {
+		close(dirfd);
+		return -1;
+	}
+	fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+	close(dirfd);
+	if (fd == -1)
+		return errno == ENOENT ? 0 : -1;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+	    st.st_size > NET_FILE_MAX || !net_file_is_safe(&st)) {
+		close(fd);
+		return -1;
+	}
+	if (!(text = malloc((size_t)st.st_size + 1))) {
+		close(fd);
+		return -1;
+	}
+	while (done < (size_t)st.st_size) {
+		got = read(fd, text + done, (size_t)st.st_size - done);
+		if (got < 0 && errno == EINTR)
+			continue;
+		if (got < 0) {
+			close(fd);
+			free(text);
+			return -1;
+		}
+		if (got == 0)
+			break;
+		done += (size_t)got;
+	}
+	close(fd);
+	while (i < done) {
+		size_t start = i;
+
+		while (i < done && text[i] != '\n')
+			i++;
+		if (dns_mark(text + start, i - start) == DNS_BLOCK_BEGIN) {
+			ret = 1;
+			break;
+		}
+		if (i < done)
+			i++;
+	}
+	free(text);
+	return ret;
+}
+
+/* lsw-net can write a marked block only into a safe regular file whose safe directory it may
+ * change. */
+static int net_resolv_conf_writable(char *out, size_t size)
+{
+	char dir[PATH_MAX], base[NAME_MAX + 1];
+	struct stat st, dst;
+	int dirfd, ret;
+
+	net_resolv_conf_path(out, size);
+	net_split_path(out, dir, sizeof(dir), base, sizeof(base));
+	if (!base[0])
+		return 0;
+	if ((dirfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)) == -1)
+		return 0;
+	if (fstat(dirfd, &dst) || !net_dir_is_safe(&dst) ||
+	    fstatat(dirfd, base, &st, AT_SYMLINK_NOFOLLOW) || !S_ISREG(st.st_mode) ||
+	    st.st_size < 0 || st.st_size > NET_FILE_MAX || !net_file_is_safe(&st)) {
+		close(dirfd);
+		return 0;
+	}
+	close(dirfd);
+	ret = !access(out, R_OK | W_OK) && !access(dir, W_OK);
+	return ret;
 }
 
 static const char *net_dns_mechanism(const char *name)
@@ -2008,53 +2546,6 @@ static const char *net_dns_mechanism(const char *name)
 	if (!strcmp(name, "resolv.conf"))
 		return "/etc/resolv.conf (a marked block)";
 	return name;
-}
-
-static int net_dns_name_compare(const void *a, const void *b)
-{
-	return strcmp(a, b);
-}
-
-/* The mechanisms that the records say are applied, once each, in the order they are met. */
-static int net_dns_record_mechanisms(char used[][32], int max)
-{
-	char state[PATH_MAX], path[PATH_MAX], line[NET_DNS_TEXT];
-	DIR *dir;
-	struct dirent *entry;
-	int count = 0, i;
-
-	if (!net_state_dir(state, sizeof(state)) || !(dir = opendir(state)))
-		return 0;
-	while ((entry = readdir(dir))) {
-		char mechanism[32] = "";
-		int applied = 0;
-		FILE *file;
-
-		if (strncmp(entry->d_name, "if-", 3))
-			continue;
-		snprintf(path, sizeof(path), "%.*s/%.*s",
-		         (int)sizeof(path) - (int)sizeof(entry->d_name) - 2, state,
-		         (int)sizeof(entry->d_name), entry->d_name);
-		if (!(file = fopen(path, "re")))
-			continue;
-		while (fgets(line, sizeof(line), file)) {
-			line[strcspn(line, "\n")] = 0;
-			if (!strncmp(line, "mechanism=", 10))
-				snprintf(mechanism, sizeof(mechanism), "%.*s",
-				         (int)sizeof(mechanism) - 1, line + 10);
-			else if (!strncmp(line, "applied=", 8))
-				applied = atoi(line + 8);
-		}
-		fclose(file);
-		if (!applied || !mechanism[0])
-			continue;
-		for (i = 0; i < count && strcmp(used[i], mechanism); i++);
-		if (i == count && count < max)
-			snprintf(used[count++], sizeof(used[0]), "%.*s",
-			         (int)sizeof(used[0]) - 1, mechanism);
-	}
-	closedir(dir);
-	return count;
 }
 
 /* The same list as one phrase, for the resolver line. */
@@ -2077,81 +2568,37 @@ static void net_dns_used(char *out, size_t size, char used[][32], int count)
 	}
 }
 
-/* Whether the resolver file has a line of the marked block of lsw-net.  status only reads it:
- * taking it out takes the privileges of the helper, and "bju net status" is a report. */
-static int net_resolv_conf_block(char *out, size_t size)
+static int net_adapter_compare(const void *a, const void *b)
 {
-	char line[4096];
-	FILE *file;
-
-	net_resolv_conf_path(out, size);
-	if (!(file = fopen(out, "re")))
-		return 0;
-	while (fgets(line, sizeof(line), file))
-		if (dns_mark(line, strcspn(line, "\n")) == DNS_BLOCK_BEGIN) {
-			fclose(file);
-			return 1;
-		}
-	fclose(file);
-	return 0;
+	return strcmp(((const struct net_adapter *)a)->name,
+	              ((const struct net_adapter *)b)->name);
 }
 
 /* One line per adapter that a driver has set name servers on, applied or not. */
-static void net_dns_adapters(void)
+static void net_dns_adapters(struct net_state_info *info)
 {
-	char state[PATH_MAX], names[64][64];
-	DIR *dir;
-	struct dirent *entry;
-	int count = 0, i, found = 0;
+	int i, found = 0;
 
-	if (!net_state_dir(state, sizeof(state)) || !(dir = opendir(state))) {
+	if (!info->count) {
 		printf("  (no adapter has set name servers)\n");
 		return;
 	}
-	while (count < 64 && (entry = readdir(dir)))
-		if (!strncmp(entry->d_name, "if-", 3))
-			snprintf(names[count++], sizeof(names[0]), "%s", entry->d_name + 3);
-	closedir(dir);
-	qsort(names, count, sizeof(names[0]), net_dns_name_compare);
-	for (i = 0; i < count; i++) {
-		char path[PATH_MAX], line[NET_DNS_TEXT], mechanism[32] = "", reason[512] = "";
-		char servers[NET_DNS_TEXT] = "", search[NET_DNS_TEXT] = "";
-		int applied = 0;
-		FILE *file;
+	qsort(info->adapters, info->count, sizeof(*info->adapters), net_adapter_compare);
+	for (i = 0; i < info->count; i++) {
+		struct net_adapter *entry = &info->adapters[i];
+		struct net_record *record = &entry->record;
 
-		snprintf(path, sizeof(path), "%.*s/if-%.*s",
-		         (int)sizeof(path) - 4 - (int)sizeof(names[0]) - 1, state,
-		         (int)sizeof(names[0]), names[i]);
-		if (!(file = fopen(path, "re")))
-			continue;
-		while (fgets(line, sizeof(line), file)) {
-			line[strcspn(line, "\n")] = 0;
-			if (!strncmp(line, "mechanism=", 10))
-				snprintf(mechanism, sizeof(mechanism), "%.*s",
-				         (int)sizeof(mechanism) - 1, line + 10);
-			else if (!strncmp(line, "applied=", 8))
-				applied = atoi(line + 8);
-			else if (!strncmp(line, "servers=", 8))
-				snprintf(servers, sizeof(servers), "%.*s", (int)sizeof(servers) - 1,
-				         line + 8);
-			else if (!strncmp(line, "search=", 7))
-				snprintf(search, sizeof(search), "%.*s", (int)sizeof(search) - 1,
-				         line + 7);
-			else if (!strncmp(line, "reason=", 7))
-				snprintf(reason, sizeof(reason), "%.*s", (int)sizeof(reason) - 1,
-				         line + 7);
-		}
-		fclose(file);
-		if (!mechanism[0])
-			continue;
-		printf("  %s: %s", names[i], servers[0] ? servers : "(no name servers)");
-		if (search[0])
-			printf(" (search %s)", search);
-		if (applied)
-			printf(" via %s%s%s\n", net_dns_mechanism(mechanism),
-			       reason[0] ? "; " : "", reason[0] ? reason : "");
+		printf("  %s: %s", entry->name,
+		       record->servers[0] ? record->servers : "(no name servers)");
+		if (record->search[0])
+			printf(" (search %s)", record->search);
+		if (record->applied)
+			printf(" via %s%s%s\n", net_dns_mechanism(record->mechanism),
+			       record->reason[0] ? "; " : "",
+			       record->reason[0] ? record->reason : "");
 		else
-			printf(" not applied%s%s\n", reason[0] ? ": " : "", reason);
+			printf(" not applied%s%s\n", record->reason[0] ? ": " : "",
+			       record->reason);
 		found = 1;
 	}
 	if (!found)
@@ -2160,26 +2607,29 @@ static void net_dns_adapters(void)
 
 static void net_dns(void)
 {
-	char tool[PATH_MAX], command[PATH_MAX], conf[PATH_MAX], mechanisms[4][32];
-	char used[2 * NET_DNS_TEXT];
+	char tool[PATH_MAX], command[PATH_MAX], conf[PATH_MAX], used[2 * NET_DNS_TEXT];
 	/* the path of the resolvectl that is named, if an override names one, and then the path
 	 * of the resolvconf that is looked for: two buffers, because net_is_openresolv() compares
 	 * the two files, and one that the other overwrote would be compared with itself */
 	const char *resolvectl = net_resolvectl_command(command, sizeof(command));
+	struct net_state_info state;
 	char *out;
 	char *save = NULL, *line;
-	int status = -1, found = 0, count, i, block, owned = 0;
+	int status = -1, found = 0, block = 0;
+	int resolvectl_timed_out = 0, resolvectl_timeout = 0, resolvectl_too_much = 0;
+	const char *resolver_state;
 
-	count = net_dns_record_mechanisms(mechanisms, 4);
-	for (i = 0; i < count; i++)
-		if (!strcmp(mechanisms[i], "resolv.conf"))
-			owned = 1;
+	net_state_scan(&state);
 	block = net_resolv_conf_block(conf, sizeof(conf));
-	if (resolvectl)
+	if (resolvectl) {
 		out = capture_tool_with_stderr((char *[]){ (char *)resolvectl, "dns", NULL },
 		                               &status);
-	else
+		resolvectl_timed_out = capture_timed_out;
+		resolvectl_timeout = capture_timeout_used;
+		resolvectl_too_much = capture_too_much;
+	} else {
 		out = calloc(1, 1);
+	}
 	line = strtok_r(out, "\n", &save);
 	while (line) {
 		char *text = line;
@@ -2192,34 +2642,51 @@ static void net_dns(void)
 		}
 		line = strtok_r(NULL, "\n", &save);
 	}
-	if (!found)
+	if (resolvectl_timed_out)
+		printf("  (resolvectl did not answer within %d s)\n", resolvectl_timeout);
+	else if (resolvectl_too_much)
+		printf("  (resolvectl printed too much output)\n");
+	else if (!found)
 		printf("  (none)\n");
+	resolver_state = resolvectl_timed_out ? "did not answer" :
+	                 resolvectl_too_much ? "printed too much output" : "is not running";
 	if (status == 0) {
 		printf("  resolver: systemd-resolved; name servers that drivers set are applied\n");
 	} else {
-		net_dns_used(used, sizeof(used), mechanisms, count);
+		net_dns_used(used, sizeof(used), state.used, state.used_count);
 		if (used[0]) {
-			printf("  resolver in use: %s; systemd-resolved is not running\n", used);
+			printf("  resolver in use: %s; systemd-resolved %s\n", used, resolver_state);
+		} else if (state.uncertain) {
+			printf("  resolver in use: cannot be told: a resolver state record or "
+			       "directory is not trusted; systemd-resolved %s\n", resolver_state);
 		} else if (net_tool_exists("LSW_NET_RESOLVCONF", resolvconf_candidates, tool,
 		                           sizeof(tool)) && net_is_openresolv(tool, resolvectl)) {
 			printf("  resolver: openresolv (resolvconf), when it may write; "
-			       "systemd-resolved is not running\n");
+			       "systemd-resolved %s\n", resolver_state);
 		} else if (net_resolv_conf_writable(conf, sizeof(conf))) {
-			printf("  resolver: %s (a marked block); systemd-resolved is not running\n",
-			       conf);
+			printf("  resolver: %s (a marked block); systemd-resolved %s\n",
+			       conf, resolver_state);
 		} else {
 			net_resolv_conf_path(conf, sizeof(conf));
-			printf("  resolver: none: systemd-resolved is not running, resolvconf is not "
-			       "installed, and %s cannot be written\n", conf);
+			printf("  resolver: none: systemd-resolved %s, resolvconf is not "
+			       "installed, and %s cannot be written\n", resolver_state, conf);
 		}
 	}
-	/* The block outlives the records, which are under /run: one that no record claims is left
-	 * from an earlier run and wins over the name servers above.  The helper removes it on its
-	 * next change; a report does not write the resolver file. */
-	if (block && !owned)
+	if (state.uncertain)
+		printf("  warning: %s: a resolver state record or directory is unreadable, "
+		       "malformed or unsafe; it is not trusted\n",
+		       state.unsafe_path[0] ? state.unsafe_path : state.path);
+	if (block < 0)
+		printf("  warning: %s cannot be read as a safe regular file; whether it holds a "
+		       "marked block is unknown\n", conf);
+	else if (block > 0 && !state.owned && state.uncertain)
+		printf("  warning: %s has a marked block, but whether an adapter owns it cannot "
+		       "be told while a resolver state record is not trusted\n", conf);
+	else if (block > 0 && !state.owned)
 		printf("  warning: %s has a marked block that no adapter owns; it is left from "
 		       "an earlier run and takes the place of the name servers above\n", conf);
-	net_dns_adapters();
+	net_dns_adapters(&state);
+	free(state.adapters);
 	free(out);
 }
 
@@ -2810,7 +3277,11 @@ enum {
 enum { ART_NONE, ART_DEB, ART_PKG, ART_BUNDLE, ART_SOURCE };
 
 struct system {
-	char *name;		/* PRETTY_NAME of /etc/os-release */
+	char *name;		/* PRETTY_NAME of os-release */
+	char *id;		/* ID of os-release, as in debian or ubuntu */
+	char *version;		/* VERSION_ID of os-release, as in 12 or 24.04 */
+	char *codename;		/* VERSION_CODENAME of os-release, as in bookworm */
+	char *id_like;		/* ID_LIKE of os-release */
 	char *machine;		/* uname -m; a fake uname can stand in for it */
 	char *release;		/* uname -r */
 	const char *manager;	/* "pacman", "apt-get", "dnf", "rpm", or NULL */
@@ -2827,37 +3298,193 @@ struct artifacts {
 	char *dkms;		/* baijiu-dkms, when there are headers to build it */
 };
 
-/* What /etc/os-release calls the distribution; the quotes are its own. */
-static char *os_name(void)
+/*
+ * A value of os-release, without the quotes that format allows and with the
+ * escapes of a double-quoted value resolved.  The file is not shell code here:
+ * only its simple KEY=VALUE lines are read.
+ */
+static char *os_value(const char *raw)
 {
-	FILE *f = fopen("/etc/os-release", "re");
-	char line[256], *pretty = NULL, *name = NULL;
+	size_t n = strlen(raw);
+	char quote = 0, *out, *p, *q;
 
+	if (n >= 2 && (raw[0] == '"' || raw[0] == '\'')) {
+		quote = raw[0];
+		if (raw[n - 1] != quote)
+			quote = 0;
+	}
+	if (!quote)
+		return format("%s", raw);
+	out = calloc(n - 1, 1);
+	if (!out)
+		die("out of memory");
+	for (p = (char *)raw + 1, q = out; p < raw + n - 1; p++) {
+		if (quote == '"' && *p == '\\' && p + 1 < raw + n - 1 &&
+		    strchr("\"\\$`", p[1]))
+			p++;
+		*q++ = *p;
+	}
+	*q = 0;
+	return out;
+}
+
+/*
+ * Which os-release to read: LSW_OS_RELEASE moves it, so a test can ask what
+ * bju would do on another machine.  When it is not set, /etc/os-release is the
+ * one, with /usr/lib/os-release as the fallback the format names.
+ */
+static char *os_release_path(void)
+{
+	const char *env = getenv("LSW_OS_RELEASE");
+
+	if (env && *env)
+		return format("%s", env);
+	if (!access("/etc/os-release", R_OK))
+		return format("%s", "/etc/os-release");
+	if (!access("/usr/lib/os-release", R_OK))
+		return format("%s", "/usr/lib/os-release");
+	return NULL;
+}
+
+/* A field of os-release: an empty value is as good as absent. */
+static void os_field(char **field, char *value)
+{
+	free(*field);
+	if (*value)
+		*field = value;
+	else {
+		free(value);
+		*field = NULL;
+	}
+}
+
+static void read_os_release(struct system *sys)
+{
+	char line_buf[256];
+	char *path = os_release_path(), *pretty = NULL, *name = NULL;
+	FILE *f;
+
+	sys->name = format("%s", "Linux");
+	if (!path)
+		return;
+	f = fopen(path, "re");
+	free(path);
 	if (!f)
-		return format("%s", "Linux");
-	while (fgets(line, sizeof(line), f)) {
+		return;
+	while (fgets(line_buf, sizeof(line_buf), f)) {
+		char *line = line_buf, *eq, *key, *raw, *value;
+
 		line[strcspn(line, "\r\n")] = 0;
-		if (!strncmp(line, "PRETTY_NAME=", 12)) {
-			free(name);
-			name = format("%s", line + 12);
-		} else if (!strncmp(line, "NAME=", 5)) {
-			free(pretty);
-			pretty = format("%s", line + 5);
+		while (*line == ' ' || *line == '\t')
+			line++;
+		if (!*line || *line == '#')
+			continue;
+		eq = strchr(line, '=');
+		if (!eq)
+			continue;
+		*eq = 0;
+		key = line;
+		raw = eq + 1;
+		while (*raw == ' ' || *raw == '\t')
+			raw++;
+		{
+			size_t len = strlen(raw);
+
+			while (len && (raw[len - 1] == ' ' || raw[len - 1] == '\t'))
+				raw[--len] = 0;
+		}
+		value = os_value(raw);
+		if (!strcmp(key, "PRETTY_NAME")) {
+			os_field(&pretty, value);
+		} else if (!strcmp(key, "NAME")) {
+			os_field(&name, value);
+		} else if (!strcmp(key, "ID")) {
+			os_field(&sys->id, value);
+		} else if (!strcmp(key, "ID_LIKE")) {
+			os_field(&sys->id_like, value);
+		} else if (!strcmp(key, "VERSION_ID")) {
+			os_field(&sys->version, value);
+		} else if (!strcmp(key, "VERSION_CODENAME")) {
+			os_field(&sys->codename, value);
+		} else {
+			free(value);
 		}
 	}
 	fclose(f);
-	if (!name)
-		return pretty ? pretty : format("%s", "Linux");
-	free(pretty);
-	if (*name == '"') {
-		size_t n = strlen(name);
-
-		if (n > 1 && name[n - 1] == '"') {
-			name[n - 1] = 0;
-			memmove(name, name + 1, n - 1);
-		}
+	if (pretty) {
+		free(name);
+		free(sys->name);
+		sys->name = pretty;
+	} else if (name) {
+		free(sys->name);
+		sys->name = name;
 	}
-	return name;
+}
+
+/*
+ * The release's Debian packages are built for Debian 12 (bookworm) and no
+ * other distribution: ID and VERSION_ID have to say so, and ID_LIKE never
+ * does.  A derivative is not Debian 12, and neither is another Debian release.
+ */
+static int is_debian12(const struct system *sys)
+{
+	if (!sys->id || strcasecmp(sys->id, "debian"))
+		return 0;
+	if (!sys->version || strcmp(sys->version, "12"))
+		return 0;
+	if (sys->codename && strcasecmp(sys->codename, "bookworm"))
+		return 0;
+	return 1;
+}
+
+static int is_ubuntu_noble(const struct system *sys)
+{
+	if (!sys->id || strcasecmp(sys->id, "ubuntu"))
+		return 0;
+	if (sys->version && !strcmp(sys->version, "24.04") &&
+	    (!sys->codename || !strcasecmp(sys->codename, "noble")))
+		return 1;
+	if (!sys->version && sys->codename && !strcasecmp(sys->codename, "noble"))
+		return 1;
+	return 0;
+}
+
+static char *system_label(const struct system *sys)
+{
+	const char *name = sys->name ? sys->name : "this machine";
+
+	if (sys->id && sys->version)
+		return format("%s (%s %s)", name, sys->id, sys->version);
+	if (sys->id)
+		return format("%s (%s)", name, sys->id);
+	return format("%s", name);
+}
+
+/*
+ * apt-get is not enough to choose the release's .deb files: they are built in
+ * a Debian 12 userland, and another distribution's libraries are not that.
+ * Say so before falling back to the portable bundle.
+ */
+static void distro_deb_refusal(const struct system *sys)
+{
+	char *label = system_label(sys);
+
+	if (is_ubuntu_noble(sys)) {
+		fprintf(stderr, "bju: Ubuntu 24.04 (noble) is not Debian 12;"
+				" the release's .deb files are built for Debian 12 only,"
+				" so they are not installed here\n");
+		fprintf(stderr, "  this release has no noble packages; the packaging workflow's"
+				" baijiu-deb-noble artifact holds them, and"
+				" bju install --from FILE installs one\n");
+	} else {
+		fprintf(stderr, "bju: %s is not Debian 12;"
+				" the release's .deb files are built for Debian 12 only,"
+				" so they are not installed here\n", label);
+		fprintf(stderr, "  a matching .deb can be installed with bju install --from FILE\n");
+	}
+	fprintf(stderr, "  falling back to the portable bundle, for this user and"
+			" without the kernel module\n");
+	free(label);
 }
 
 /*
@@ -3010,6 +3637,9 @@ static char *package_version(const char *manager, const char *package)
 		size_t n = strlen(package);
 
 		text = capture_tool((char *[]){ "pacman", "-Q", (char *)package, NULL }, &status);
+		if (capture_timed_out)
+			fprintf(stderr, "bju: pacman did not answer within %d s\n",
+			        capture_timeout_used);
 		if (text && status == 0) {
 			char *line = text;
 
@@ -3037,6 +3667,9 @@ static char *package_version(const char *manager, const char *package)
 	} else if (!strcmp(manager, "apt-get")) {
 		text = capture_tool((char *[]){ "dpkg-query", "-W", "-f=${Version}", (char *)package, NULL },
 				    &status);
+		if (capture_timed_out)
+			fprintf(stderr, "bju: dpkg-query did not answer within %d s\n",
+			        capture_timeout_used);
 		if (text && status == 0 && *text)
 			version = format("%.*s", (int)strcspn(text, "\r\n"), text);
 	}
@@ -3086,7 +3719,7 @@ static char *bundle_version(void)
 static void detect_system(struct system *sys)
 {
 	memset(sys, 0, sizeof(*sys));
-	sys->name = os_name();
+	read_os_release(sys);
 	sys->machine = machine_name();
 	sys->release = kernel_release();
 	sys->manager = system_manager();
@@ -3255,6 +3888,12 @@ static int compute_digest(const char *path, char out[65])
 	int status;
 
 	text = capture_tool((char *[]){ "sha256sum", "--", (char *)path, NULL }, &status);
+	if (capture_timed_out) {
+		fprintf(stderr, "bju: sha256sum did not answer within %d s\n",
+		        capture_timeout_used);
+		free(text);
+		return -1;
+	}
 	if (!text || status != 0 || digest_in(text, out)) {
 		fprintf(stderr, "bju: sha256sum cannot read %s; coreutils is needed\n", path);
 		free(text);
@@ -3848,15 +4487,23 @@ static int install_command(int argc, char **argv)
 	else if (sys.manager && !strcmp(sys.manager, "pacman"))
 		kind = ART_PKG;
 	else if (sys.manager && !strcmp(sys.manager, "apt-get"))
-		kind = ART_DEB;
+		kind = is_debian12(&sys) ? ART_DEB : ART_BUNDLE;
 	else
 		kind = ART_BUNDLE;
 
 	printf("install:  %s\n", version ? format("baijiu %s", version) :
 	       from ? "the file you gave" : "not a release");
-	printf("system:   %s (%s), %s\n", sys.name,
+	printf("system:   %s (%s), %s", sys.name,
 	       sys.manager ? sys.manager : "no package manager",
 	       sys.machine ? sys.machine : "unknown machine");
+	if (sys.id) {
+		printf(", %s", sys.id);
+		if (sys.version)
+			printf(" %s", sys.version);
+		if (sys.codename)
+			printf(" (%s)", sys.codename);
+	}
+	printf("\n");
 	printf("kernel:   %s, %s\n", sys.release ? sys.release : "unknown",
 	       sys.headers ? "headers present" : "no headers");
 	printf("secure boot: %s\n", sys.secureboot == 1 ? "on" :
@@ -3896,6 +4543,17 @@ static int install_command(int argc, char **argv)
 		fprintf(stderr, "bju: %s is an Arch package, and this machine installs packages"
 				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
 		return NOT_FOUND;
+	}
+	if (from && kind == ART_DEB && sys.manager && !strcmp(sys.manager, "apt-get") &&
+	    !is_debian12(&sys)) {
+		char *label = system_label(&sys);
+
+		fprintf(stderr, "bju: note: %s is not Debian 12; %s is installed because"
+				" --from named it\n", label, name_of(from));
+		free(label);
+	} else if (!from && kind == ART_BUNDLE && sys.manager &&
+		   !strcmp(sys.manager, "apt-get")) {
+		distro_deb_refusal(&sys);
 	}
 	if (!version) {
 		if (from)
@@ -4347,8 +5005,9 @@ static char *module_path(int *compressed)
 }
 
 /* 1 when the module carries a signature, 0 when it does not, -1 when this
- * cannot tell; *signer is the key's name when modinfo knows it. */
-static int module_signature(const char *path, int compressed, char **signer)
+ * cannot tell, -2 when modinfo did not answer; *signer is the key's name when
+ * modinfo knows it. */
+static int module_signature(const char *path, int compressed, char **signer, int *timeout)
 {
 	char magic[] = MODULE_SIG_MAGIC, tail[sizeof(magic) - 1];
 	char *text, *end;
@@ -4356,8 +5015,16 @@ static int module_signature(const char *path, int compressed, char **signer)
 	int fd, status;
 
 	*signer = NULL;
+	if (timeout)
+		*timeout = 0;
 	/* kmod reads the signature of a compressed module as well */
 	text = capture_tool((char *[]){ "modinfo", "-F", "signer", (char *)path, NULL }, &status);
+	if (capture_timed_out) {
+		if (timeout)
+			*timeout = capture_timeout_used;
+		free(text);
+		return -2;
+	}
 	if (text && status == 0) {
 		for (end = text + strlen(text); end > text && end[-1] == '\n'; )
 			*--end = 0;
@@ -4469,6 +5136,7 @@ enum {
 	KEY_PENDING = 2,
 	KEY_BLOCKED = 3,
 	KEY_NO_MOKUTIL = 4,
+	KEY_TIMED_OUT = 5,
 };
 
 /* What one mokutil --test-key answer says.  A blacklist result is a revocation,
@@ -4497,11 +5165,13 @@ static int mok_output_state(const char *text, int blacklist)
 /* What mokutil says about the key, or why it cannot say.  A key of another
  * name is in the firmware's db or in a file only its owner knows, and mokutil
  * would not answer for it. */
-static int key_state(const char *signer)
+static int key_state(const char *signer, int *timeout)
 {
 	char *cert = mok_cert(signer), *text, *tool;
 	int status, state, xstate, ret;
 
+	if (timeout)
+		*timeout = 0;
 	if (!known_signer(signer) || !cert || access(cert, R_OK)) {
 		free(cert);
 		return KEY_UNKNOWN;
@@ -4513,11 +5183,25 @@ static int key_state(const char *signer)
 	}
 	free(tool);
 	text = capture_tool((char *[]){ "mokutil", "--test-key", cert, NULL }, &status);
+	if (capture_timed_out) {
+		if (timeout)
+			*timeout = capture_timeout_used;
+		free(text);
+		free(cert);
+		return KEY_TIMED_OUT;
+	}
 	state = mok_output_state(text, 0);
 	free(text);
 	/* --test-key takes an argument, so --mokx has to precede it (or follow its
 	 * argument): otherwise getopt_long reads --mokx as the certificate path. */
 	text = capture_tool((char *[]){ "mokutil", "--mokx", "--test-key", cert, NULL }, &status);
+	if (capture_timed_out) {
+		if (timeout)
+			*timeout = capture_timeout_used;
+		free(text);
+		free(cert);
+		return KEY_TIMED_OUT;
+	}
 	xstate = mok_output_state(text, 1);
 	free(text);
 	ret = xstate == KEY_BLOCKED || state == KEY_BLOCKED ? KEY_BLOCKED : state;
@@ -4532,6 +5216,7 @@ static int check_signing(char *detail, size_t size)
 	char *level = lockdown_level(), *path, *signer = NULL, *quoted = NULL, *cert;
 	char why[160] = "";
 	int compressed = 0, signature = 0, secure, state = KEY_UNKNOWN, loaded, fd, ret;
+	int signature_timeout = 0, key_timeout = 0;
 	int enforced = sig_enforced();
 	int locked = level && strcmp(level, "none");
 
@@ -4551,7 +5236,7 @@ static int check_signing(char *detail, size_t size)
 	if (loaded)
 		close(fd);
 	if (path)
-		signature = module_signature(path, compressed, &signer);
+		signature = module_signature(path, compressed, &signer, &signature_timeout);
 	name = signer ? signer : "a key that modinfo does not name";
 	cert = mok_cert(signer);
 
@@ -4566,8 +5251,21 @@ static int check_signing(char *detail, size_t size)
 		ret = CHECK_WARN;
 	} else if (!secure && !locked && !enforced) {
 		/* whether the module is signed does not matter on this machine */
-		snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed");
+		if (signature_timeout)
+			snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed "
+				 "(modinfo did not answer within %d s)", signature_timeout);
+		else
+			snprintf(detail, size, "Secure Boot is off, so lsw.ko need not be signed");
 		ret = CHECK_OK;
+	} else if (signature == -2) {
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on, and modinfo did not answer within %d s "
+				 "about the signature of lsw.ko", signature_timeout);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s), "
+				 "and modinfo did not answer within %d s about lsw.ko",
+				 why, signature_timeout);
+		ret = CHECK_WARN;
 	} else if (secure && level && !locked && !enforced && signature == 0) {
 		/* the firmware started the kernel locked down unless it says otherwise */
 		snprintf(detail, size,
@@ -4600,7 +5298,7 @@ static int check_signing(char *detail, size_t size)
 			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
 				 "lsw.ko is signed by \"%s\" and the kernel took it", why, name);
 		ret = CHECK_OK;
-	} else if ((state = key_state(signer)) == KEY_ENROLLED) {
+	} else if ((state = key_state(signer, &key_timeout)) == KEY_ENROLLED) {
 		if (secure)
 			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\", whose key is enrolled",
 				 name);
@@ -4645,6 +5343,15 @@ static int check_signing(char *detail, size_t size)
 			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
 				 "lsw.ko is signed by \"%s\"; mokutil is not installed, so whether the kernel "
 				 "trusts that key cannot be checked: install mokutil", why, name);
+		ret = CHECK_WARN;
+	} else if (state == KEY_TIMED_OUT) {
+		if (secure)
+			snprintf(detail, size, "Secure Boot is on; lsw.ko is signed by \"%s\"; mokutil did not "
+				 "answer within %d s", name, key_timeout);
+		else
+			snprintf(detail, size, "Secure Boot is off, but module signatures are enforced (%s); "
+				 "lsw.ko is signed by \"%s\"; mokutil did not answer within %d s",
+				 why, name, key_timeout);
 		ret = CHECK_WARN;
 	} else {
 		if (secure)
@@ -4699,6 +5406,16 @@ static int check_dkms(char *detail, size_t size)
 
 	snprintf(want, sizeof(want), "lsw/%s", LSW_VERSION);
 	text = capture_tool((char *[]){ "dkms", "status", NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "dkms did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
+	if (capture_too_much) {
+		snprintf(detail, size, "dkms printed too much output");
+		free(text);
+		return CHECK_WARN;
+	}
 	if (!text || status != 0) {
 		free(text);
 		snprintf(detail, size, "dkms is not installed");
@@ -4746,6 +5463,11 @@ static int check_net(char *detail, size_t size)
 		return CHECK_WARN;
 	}
 	caps = capture_tool((char *[]){ "getcap", path, NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "getcap did not answer within %d s", capture_timeout_used);
+		free(caps);
+		return CHECK_WARN;
+	}
 	if (caps && status == 0 && strstr(caps, "cap_net_admin")) {
 		snprintf(detail, size, "bju-net has the capabilities it needs");
 		free(caps);
@@ -4772,6 +5494,11 @@ static int check_vulkan(char *detail, size_t size)
 	int status, major = 0, minor = 0;
 
 	text = capture_tool((char *[]){ "vulkaninfo", "--summary", NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "vulkaninfo did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
 	if (!text || status != 0) {
 		free(text);
 		snprintf(detail, size, "vulkaninfo is not there or finds no driver");
@@ -4794,6 +5521,11 @@ static int check_fonts(char *detail, size_t size)
 	int status;
 
 	text = capture_tool((char *[]){ "fc-list", ":lang=zh", NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "fc-list did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
 	if (!text || status != 0) {
 		free(text);
 		snprintf(detail, size, "no fontconfig to ask for a CJK font");
@@ -4886,6 +5618,11 @@ static int check_dmesg(char *detail, size_t size)
 	int status;
 
 	text = capture_tool((char *[]){ "dmesg", "--level=err", NULL }, &status);
+	if (capture_timed_out) {
+		snprintf(detail, size, "dmesg did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
 	if (!text || status != 0) {
 		free(text);
 		snprintf(detail, size, "cannot read the kernel log");
@@ -5051,9 +5788,9 @@ static void usage(FILE *out)
 		"       bju wine arguments...   run Wine tools in the prefix, e.g. bju wine winecfg\n"
 		"       bju service list|start NAME|stop NAME|query NAME\n"
 		"                               the services of the prefix, through sc\n"
-		"       bju trace [--json] [--channels LIST] [-- PROGRAM ...]\n"
-		"                               processes, driver hosts and kernel messages; with --,\n"
-		"                               run PROGRAM with those WINEDEBUG channels\n"
+		"       bju trace [--json] [--sample MS] [--channels LIST] [-- PROGRAM ...]\n"
+		"                               processes, driver hosts, their log and CPU state;\n"
+		"                               with --, run PROGRAM with those WINEDEBUG channels\n"
 		"       bju usb list [HOST]     the devices attached from another machine, or\n"
 		"                               those that HOST exports with usbipd\n"
 		"       bju usb attach HOST BUSID\n"
@@ -5139,15 +5876,59 @@ static int service_command(int argc, char **argv)
 
 /* ---- tracing ------------------------------------------------------- */
 
+#define TRACE_MAX_PROCS		64
+#define TRACE_MAX_THREADS	32
+#define TRACE_LOG_TAIL		(8 * 1024)
+#define TRACE_LOG_LINES		20
+#define TRACE_LOG_LINE		512
+#define TRACE_BUSY_PERCENT	80.0
+#define TRACE_DEFAULT_SAMPLE_MS	250
+#define TRACE_MAX_SAMPLE_MS	60000
+
+struct traced_thread {
+	int tid;
+	char state;
+	unsigned long long starttime;
+	unsigned long long ticks0, ticks;
+	double percent;
+	int busy, stuck, ended;
+	char warning[128];
+};
+
 struct traced {
 	int pid;
 	const char *kind;
 	char command[4096];
+	char state;
+	int have_stat;
+	unsigned long long starttime;
+	unsigned long long ticks0, ticks;
+	double percent;
+	int busy, stuck, ended;
+	int sampled;
+	int nr_threads;
+	struct traced_thread threads[TRACE_MAX_THREADS];
+	char warning[256];
 };
+
+struct trace_log {
+	char *path;
+	int present;
+	int truncated;
+	int count;
+	char *lines[TRACE_LOG_LINES];
+};
+
+static const char *proc_root(void)
+{
+	const char *p = getenv("LSW_PROC_ROOT");
+
+	return p && *p ? p : "/proc";
+}
 
 static ssize_t read_proc_file(int pid, const char *name, char *buf, size_t size)
 {
-	char *path = format("/proc/%d/%s", pid, name);
+	char *path = format("%s/%d/%s", proc_root(), pid, name);
 	ssize_t got;
 	int fd;
 
@@ -5214,7 +5995,7 @@ static const char *process_kind(const char *cmdline)
 
 static int trace_processes(const char *prefix, struct traced *out, int max)
 {
-	DIR *dir = opendir("/proc");
+	DIR *dir = opendir(proc_root());
 	struct dirent *entry;
 	char *want = format("WINEPREFIX=%s", prefix);
 	int count = 0;
@@ -5247,6 +6028,8 @@ static int trace_processes(const char *prefix, struct traced *out, int max)
 					for (i = 0; i < cmd_size; i++)
 						if (!cmd[i])
 							cmd[i] = ' ';
+					cmd[cmd_size] = 0;
+					sanitize_text(cmd);
 					out[count].pid = pid;
 					out[count].kind = process_kind(cmd);
 					snprintf(out[count].command, sizeof(out[count].command), "%s", cmd);
@@ -5260,6 +6043,410 @@ static int trace_processes(const char *prefix, struct traced *out, int max)
 	closedir(dir);
 	free(want);
 	return count;
+}
+
+/* state, utime, stime and starttime of a /proc stat (or a thread's stat) */
+static int read_stat_file(const char *path, char *state, unsigned long long *ticks,
+			  unsigned long long *starttime)
+{
+	char buf[4096], *end, *copy, *tok, *save = NULL;
+	unsigned long long utime = 0, stime = 0, start = 0;
+	int fd, idx = 0, seen = 0;
+	ssize_t got;
+
+	fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return -1;
+	got = read(fd, buf, sizeof(buf) - 1);
+	close(fd);
+	if (got <= 0)
+		return -1;
+	buf[got] = 0;
+	end = strrchr(buf, ')');
+	if (!end)
+		return -1;
+	copy = strdup(end + 1);
+	if (!copy)
+		return -1;
+	for (tok = strtok_r(copy, " \t\r\n", &save); tok;
+	     tok = strtok_r(NULL, " \t\r\n", &save), idx++) {
+		if (idx == 0) {
+			*state = tok[0];
+			seen |= 1;
+		} else if (idx == 11) {
+			utime = strtoull(tok, NULL, 10);
+			seen |= 2;
+		} else if (idx == 12) {
+			stime = strtoull(tok, NULL, 10);
+			seen |= 4;
+		} else if (idx == 19) {
+			start = strtoull(tok, NULL, 10);
+			seen |= 8;
+			break;
+		}
+	}
+	free(copy);
+	if (seen != 15)
+		return -1;
+	*ticks = utime + stime;
+	*starttime = start;
+	return 0;
+}
+
+static int read_proc_ticks(int pid, char *state, unsigned long long *ticks,
+			   unsigned long long *starttime)
+{
+	char *path = format("%s/%d/stat", proc_root(), pid);
+	int ret = read_stat_file(path, state, ticks, starttime);
+
+	free(path);
+	return ret;
+}
+
+static int read_thread_ticks(int pid, int tid, char *state, unsigned long long *ticks,
+			     unsigned long long *starttime)
+{
+	char *path = format("%s/%d/task/%d/stat", proc_root(), pid, tid);
+	int ret = read_stat_file(path, state, ticks, starttime);
+
+	free(path);
+	return ret;
+}
+
+static int trace_read_threads(struct traced *p)
+{
+	char *dirpath = format("%s/%d/task", proc_root(), p->pid);
+	DIR *dir = opendir(dirpath);
+	struct dirent *entry;
+	int count = 0;
+
+	free(dirpath);
+	if (!dir)
+		return 0;
+	while ((entry = readdir(dir)) && count < TRACE_MAX_THREADS) {
+		char state;
+		unsigned long long ticks, starttime;
+		int tid;
+
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		tid = atoi(entry->d_name);
+		if (read_thread_ticks(p->pid, tid, &state, &ticks, &starttime))
+			continue;
+		p->threads[count].tid = tid;
+		p->threads[count].state = state;
+		p->threads[count].starttime = starttime;
+		p->threads[count].ticks0 = ticks;
+		p->threads[count].ticks = ticks;
+		p->threads[count].ended = 0;
+		count++;
+	}
+	closedir(dir);
+	p->nr_threads = count;
+	return count;
+}
+
+static void trace_snapshot_begin(struct traced *procs, int count)
+{
+	int i;
+
+	for (i = 0; i < count; i++) {
+		struct traced *p = &procs[i];
+
+		p->have_stat = !read_proc_ticks(p->pid, &p->state, &p->ticks0,
+						&p->starttime);
+		p->ticks = p->ticks0;
+		p->ended = 0;
+		p->nr_threads = 0;
+		if (p->have_stat)
+			trace_read_threads(p);
+	}
+}
+
+static void trace_snapshot_read_end(struct traced *procs, int count, int sampled)
+{
+	int i, t;
+
+	if (!sampled)
+		return;
+	for (i = 0; i < count; i++) {
+		struct traced *p = &procs[i];
+		char state;
+		unsigned long long ticks, starttime;
+
+		if (!p->have_stat)
+			continue;
+		if (read_proc_ticks(p->pid, &state, &ticks, &starttime) ||
+		    starttime != p->starttime) {
+			p->ended = 1;
+			continue;
+		}
+		p->state = state;
+		p->ticks = ticks;
+		for (t = 0; t < p->nr_threads; t++) {
+			struct traced_thread *th = &p->threads[t];
+
+			if (read_thread_ticks(p->pid, th->tid, &state, &ticks, &starttime) ||
+			    starttime != th->starttime) {
+				th->ended = 1;
+				continue;
+			}
+			th->state = state;
+			th->ticks = ticks;
+		}
+	}
+}
+
+static void warn_append(char *dst, size_t size, const char *fmt, ...)
+	__attribute__((format(printf, 3, 4)));
+
+static void warn_append(char *dst, size_t size, const char *fmt, ...)
+{
+	size_t used = strlen(dst);
+	va_list ap;
+	int ret;
+
+	if (used) {
+		if (used + 2 >= size)
+			return;
+		dst[used++] = ';';
+		dst[used++] = ' ';
+	} else if (used + 1 >= size) {
+		return;
+	}
+	va_start(ap, fmt);
+	ret = vsnprintf(dst + used, size - used, fmt, ap);
+	va_end(ap);
+	(void)ret;
+}
+
+static void trace_state_warning(char *dst, size_t size, char state, int nr)
+{
+	if (state == 'D') {
+		if (nr > 0)
+			warn_append(dst, size, "thread %d stuck (state D)", nr);
+		else
+			warn_append(dst, size, "stuck (state D)");
+	} else if (state == 'T') {
+		if (nr > 0)
+			warn_append(dst, size, "thread %d stopped (state T)", nr);
+		else
+			warn_append(dst, size, "stopped (state T)");
+	}
+}
+
+static long trace_clk_tck(void)
+{
+	long clk = sysconf(_SC_CLK_TCK);
+
+	return clk > 0 ? clk : 100;
+}
+
+static double cpu_percent(unsigned long long before, unsigned long long after,
+			  double elapsed_ms, long clk)
+{
+	if (elapsed_ms <= 0 || after <= before || clk <= 0)
+		return 0.0;
+	return (double)(after - before) * 100000.0 / ((double)clk * elapsed_ms);
+}
+
+static void trace_snapshot_eval(struct traced *procs, int count, int sampled,
+				double elapsed_ms)
+{
+	long clk = trace_clk_tck();
+	int i, t;
+
+	for (i = 0; i < count; i++) {
+		struct traced *p = &procs[i];
+
+		p->sampled = sampled && p->have_stat && !p->ended;
+		p->warning[0] = 0;
+		p->busy = p->stuck = 0;
+		p->percent = 0.0;
+		if (p->ended) {
+			p->have_stat = 0;
+			p->state = '?';
+			p->ticks = p->ticks0 = 0;
+			p->nr_threads = 0;
+			p->sampled = 0;
+			continue;
+		}
+		if (!p->have_stat)
+			continue;
+		if (sampled) {
+			p->percent = cpu_percent(p->ticks0, p->ticks, elapsed_ms, clk);
+			if (p->percent >= TRACE_BUSY_PERCENT) {
+				p->busy = 1;
+				warn_append(p->warning, sizeof(p->warning),
+					    "burning CPU (%.1f%%)", p->percent);
+			}
+			if (p->state == 'D')
+				p->stuck = 1;
+			trace_state_warning(p->warning, sizeof(p->warning), p->state, 0);
+		}
+		for (t = 0; t < p->nr_threads; t++) {
+			struct traced_thread *th = &p->threads[t];
+
+			th->warning[0] = 0;
+			th->busy = th->stuck = 0;
+			th->percent = 0.0;
+			if (!sampled)
+				continue;
+			if (th->ended) {
+				th->state = '?';
+				th->ticks = th->ticks0 = 0;
+				continue;
+			}
+			th->percent = cpu_percent(th->ticks0, th->ticks, elapsed_ms, clk);
+			if (th->percent >= TRACE_BUSY_PERCENT) {
+				th->busy = 1;
+				warn_append(th->warning, sizeof(th->warning),
+					    "burning CPU (%.1f%%)", th->percent);
+				warn_append(p->warning, sizeof(p->warning),
+					    "thread %d burning CPU (%.1f%%)", th->tid,
+					    th->percent);
+			}
+			if (th->state == 'D') {
+				th->stuck = 1;
+				warn_append(th->warning, sizeof(th->warning), "stuck (state D)");
+				warn_append(p->warning, sizeof(p->warning),
+					    "thread %d stuck (state D)", th->tid);
+			} else if (th->state == 'T') {
+				warn_append(th->warning, sizeof(th->warning), "stopped (state T)");
+				warn_append(p->warning, sizeof(p->warning),
+					    "thread %d stopped (state T)", th->tid);
+			}
+		}
+	}
+}
+
+static void trace_log_read(const char *prefix, struct trace_log *log)
+{
+	char *buf, *p, *end;
+	struct stat st;
+	off_t start = 0;
+	ssize_t got;
+	size_t want;
+	int fd, i, at_line_start = 0;
+
+	memset(log, 0, sizeof(*log));
+	log->path = lsw_session_log(prefix);
+	if (!log->path)
+		log->path = strdup("");
+	if (!log->path)
+		return;
+	{
+		int dirfd = lsw_session_dir_fd(0);
+		const char *base = strrchr(log->path, '/');
+
+		if (dirfd < 0)
+			return;
+		base = base ? base + 1 : log->path;
+		fd = openat(dirfd, base, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+		close(dirfd);
+	}
+	if (fd < 0)
+		return;
+	if (fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_uid != getuid()) {
+		close(fd);
+		return;
+	}
+	log->present = 1;
+	if (st.st_size <= 0) {
+		close(fd);
+		return;
+	}
+	if (st.st_size > TRACE_LOG_TAIL) {
+		start = st.st_size - TRACE_LOG_TAIL;
+		log->truncated = 1;
+		want = TRACE_LOG_TAIL;
+	} else {
+		want = st.st_size;
+	}
+	buf = malloc(want + 1);
+	if (!buf) {
+		close(fd);
+		return;
+	}
+	do
+		got = pread(fd, buf, want, start);
+	while (got < 0 && errno == EINTR);
+	if (start > 0 && got > 0) {
+		char prev;
+		ssize_t n;
+
+		do
+			n = pread(fd, &prev, 1, start - 1);
+		while (n < 0 && errno == EINTR);
+		at_line_start = n == 1 && prev == '\n';
+	}
+	close(fd);
+	if (got <= 0) {
+		free(buf);
+		return;
+	}
+	for (ssize_t b = 0; b < got; b++)
+		if (!buf[b])
+			buf[b] = '?';
+	buf[got] = 0;
+	{
+		char *lines[TRACE_LOG_LINES] = {0};
+		int line_count = 0;
+
+		p = buf;
+		end = buf + got;
+		if (start > 0 && !at_line_start) {
+			char *nl = memchr(p, '\n', (size_t)(end - p));
+
+			if (nl)
+				p = nl + 1;
+		}
+		while (p < end) {
+			char *nl = memchr(p, '\n', (size_t)(end - p));
+			size_t len = nl ? (size_t)(nl - p) : (size_t)(end - p);
+
+			if (len && p[len - 1] == '\r')
+				len--;
+			if (len) {
+				char *line;
+
+				if (len > TRACE_LOG_LINE) {
+					len = TRACE_LOG_LINE;
+					log->truncated = 1;
+				}
+				line = malloc(len + 1);
+				if (line) {
+					memcpy(line, p, len);
+					line[len] = 0;
+					sanitize_text(line);
+					if (line_count == TRACE_LOG_LINES) {
+						free(lines[0]);
+						memmove(lines, lines + 1,
+							(TRACE_LOG_LINES - 1) * sizeof(*lines));
+						line_count--;
+						log->truncated = 1;
+					}
+					lines[line_count++] = line;
+				}
+			}
+			if (!nl)
+				break;
+			p = nl + 1;
+		}
+		for (i = 0; i < line_count; i++)
+			log->lines[i] = lines[i];
+		log->count = line_count;
+	}
+	free(buf);
+}
+
+static void trace_log_free(struct trace_log *log)
+{
+	int i;
+
+	free(log->path);
+	for (i = 0; i < log->count; i++)
+		free(log->lines[i]);
 }
 
 static void trace_messages(const char *text, int json)
@@ -5294,14 +6481,25 @@ static int trace_command(int argc, char **argv)
 {
 	const char *prefix = prefix_path(), *channels = NULL;
 	struct traced *procs;
+	struct trace_log log;
 	char *dmesg;
-	int json = 0, status = 0, count, i;
+	int json = 0, status = 0, count, i, sample_ms = -1, sampled = 0;
+	double elapsed_ms = 0.0;
 
 	for (i = 0; i < argc; i++) {
 		if (!strcmp(argv[i], "--json")) {
 			json = 1;
 		} else if (!strcmp(argv[i], "--channels") && i + 1 < argc) {
 			channels = argv[++i];
+		} else if (!strcmp(argv[i], "--sample") && i + 1 < argc) {
+			char *end;
+			long value;
+
+			errno = 0;
+			value = strtol(argv[++i], &end, 10);
+			if (errno || *end || value < 0 || value > TRACE_MAX_SAMPLE_MS)
+				return USAGE_ERROR;
+			sample_ms = (int)value;
 		} else if (!strcmp(argv[i], "--")) {
 			if (i + 1 >= argc)
 				return USAGE_ERROR;
@@ -5317,24 +6515,93 @@ static int trace_command(int argc, char **argv)
 	if (channels)
 		return USAGE_ERROR;
 
-	procs = calloc(64, sizeof(*procs));
+	procs = calloc(TRACE_MAX_PROCS, sizeof(*procs));
 	if (!procs)
 		die("out of memory");
-	count = trace_processes(prefix, procs, 64);
+	count = trace_processes(prefix, procs, TRACE_MAX_PROCS);
+	if (sample_ms < 0) {
+		int has_driver = 0;
+
+		for (i = 0; i < count; i++)
+			if (!strcmp(procs[i].kind, "driver"))
+				has_driver = 1;
+		sample_ms = has_driver ? TRACE_DEFAULT_SAMPLE_MS : 0;
+	}
+	{
+		struct timespec start, end;
+		int do_sample = sample_ms > 0 && count > 0;
+
+		clock_gettime(CLOCK_MONOTONIC, &start);
+		trace_snapshot_begin(procs, count);
+		if (do_sample) {
+			struct timespec left = {
+				.tv_sec = sample_ms / 1000,
+				.tv_nsec = (long)(sample_ms % 1000) * 1000000,
+			};
+
+			while (nanosleep(&left, &left) < 0 && errno == EINTR)
+				;
+		}
+		trace_snapshot_read_end(procs, count, do_sample);
+		clock_gettime(CLOCK_MONOTONIC, &end);
+		if (do_sample) {
+			elapsed_ms = (end.tv_sec - start.tv_sec) * 1000.0 +
+				     (end.tv_nsec - start.tv_nsec) / 1000000.0;
+			sampled = 1;
+		}
+	}
+	trace_snapshot_eval(procs, count, sampled, elapsed_ms);
+	trace_log_read(prefix, &log);
 	dmesg = capture_tool((char *[]){ "dmesg", "--level=err,warn", NULL }, &status);
+	if (capture_timed_out)
+		fprintf(stderr, "bju: dmesg did not answer within %d s\n", capture_timeout_used);
 
 	if (json) {
 		printf("{\"prefix\":");
 		json_string(stdout, prefix);
-		printf(",\"module\":%s,\"processes\":[",
-		       access("/dev/lsw", F_OK) == 0 ? "true" : "false");
-		for (i = 0; i < count; i++) {
+		printf(",\"module\":%s,\"sample_ms\":%d,\"log\":{\"path\":",
+		       access("/dev/lsw", F_OK) == 0 ? "true" : "false", sample_ms);
+		json_string(stdout, log.path);
+		printf(",\"present\":%s,\"truncated\":%s,\"tail\":[",
+		       log.present ? "true" : "false", log.truncated ? "true" : "false");
+		for (i = 0; i < log.count; i++) {
 			if (i)
 				fputc(',', stdout);
-			printf("{\"pid\":%d,\"kind\":", procs[i].pid);
-			json_string(stdout, procs[i].kind);
-			printf(",\"command\":");
-			json_string(stdout, procs[i].command);
+			json_string(stdout, log.lines[i]);
+		}
+		printf("]},\"processes\":[");
+		for (i = 0; i < count; i++) {
+			struct traced *p = &procs[i];
+
+			if (i)
+				fputc(',', stdout);
+			printf("{\"pid\":%d,\"kind\":", p->pid);
+			json_string(stdout, p->kind);
+			printf(",\"state\":\"%c\",\"cpu_ms\":%llu,\"cpu_percent\":%.1f,"
+			       "\"busy\":%s,\"stuck\":%s,\"sampled\":%s,\"warning\":",
+			       p->have_stat ? p->state : '?',
+			       p->have_stat ? p->ticks * 1000ull / (unsigned long long)trace_clk_tck() : 0,
+			       p->percent, p->busy ? "true" : "false",
+			       p->stuck ? "true" : "false", p->sampled ? "true" : "false");
+			json_string(stdout, p->warning);
+			printf(",\"threads\":[");
+			for (int t = 0; t < p->nr_threads; t++) {
+				struct traced_thread *th = &p->threads[t];
+
+				if (t)
+					fputc(',', stdout);
+				printf("{\"tid\":%d,\"state\":\"%c\",\"cpu_ms\":%llu,"
+				       "\"cpu_percent\":%.1f,\"busy\":%s,\"stuck\":%s,"
+				       "\"warning\":",
+				       th->tid, th->state,
+				       th->ticks * 1000ull / (unsigned long long)trace_clk_tck(),
+				       th->percent, th->busy ? "true" : "false",
+				       th->stuck ? "true" : "false");
+				json_string(stdout, th->warning);
+				fputc('}', stdout);
+			}
+			printf("],\"command\":");
+			json_string(stdout, p->command);
 			fputc('}', stdout);
 		}
 		printf("],\"messages\":");
@@ -5344,9 +6611,39 @@ static int trace_command(int argc, char **argv)
 		printf("prefix:   %s\n", prefix);
 		printf("module:   %s\n", access("/dev/lsw", F_OK) == 0 ? "/dev/lsw" :
 		       "no /dev/lsw; programs run with ntsync or wineserver");
+		printf("driver log: %s%s\n", log.path && *log.path ? log.path : "(none)",
+		       log.truncated ? " (truncated)" : "");
+		if (!log.present)
+			printf("  (no session log)\n");
+		else if (!log.count)
+			printf("  (empty)\n");
+		else
+			for (i = 0; i < log.count; i++)
+				printf("  %s\n", log.lines[i]);
+		if (sampled)
+			printf("sample:   %d ms\n", sample_ms);
 		printf("processes:\n");
-		for (i = 0; i < count; i++)
-			printf("  %d %-8s %s\n", procs[i].pid, procs[i].kind, procs[i].command);
+		for (i = 0; i < count; i++) {
+			struct traced *p = &procs[i];
+
+			printf("  %d %-8s %c %s\n", p->pid, p->kind,
+			       p->have_stat ? p->state : '?', p->command);
+			if (p->sampled)
+				printf("    cpu %.1f%%%s\n", p->percent,
+				       p->nr_threads ? "" : " (process)");
+			for (int t = 0; t < p->nr_threads; t++) {
+				if (p->sampled)
+					printf("    thread %d: state %c, cpu %.1f%%%s\n",
+					       p->threads[t].tid, p->threads[t].state,
+					       p->threads[t].percent,
+					       p->threads[t].warning[0] ? ", warning" : "");
+				else
+					printf("    thread %d: state %c\n",
+					       p->threads[t].tid, p->threads[t].state);
+			}
+			if (p->warning[0])
+				printf("    warning: %s\n", p->warning);
+		}
 		if (!count)
 			printf("  (none)\n");
 		printf("kernel messages for bju:\n");
@@ -5355,6 +6652,7 @@ static int trace_command(int argc, char **argv)
 		else
 			printf("  (dmesg is not readable)\n");
 	}
+	trace_log_free(&log);
 	free(dmesg);
 	free(procs);
 	return OK;

@@ -7,8 +7,9 @@ makepkg -si
 ```
 
 `baijiu` installs `/opt/lsw/<version>` and `current`, `/usr/bin/bju` and
-`bju-session` (with `lsw` and `lsw-session` as links to them), the desktop file
-and the Steam compatibility tool, with Wine,
+`bju-session` (with `lsw` and `lsw-session` as links to them), the desktop file,
+the `lsw-net-reconcile.service` system unit that clears a stale marked
+resolver block at boot, and the Steam compatibility tool, with Wine,
 DXVK/vkd3d-proton/dxvk-nvapi, KMDF, mono/gecko and the fonts.  It runs
 programs without the module, through ntsync or wineserver.
 

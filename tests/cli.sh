@@ -288,6 +288,143 @@ check_status "doctor --json" 2 "$lsw" doctor --json
 check "the JSON has every check" test "$("$lsw" doctor --json | grep -o '"name"' | wc -l)" = 13
 check "the JSON is one line" test "$("$lsw" doctor --json | wc -l)" = 1
 
+# ---- a helper that hangs --------------------------------------------
+#
+# capture_tool bounds every helper that a report runs; the bound is one
+# LSW_TOOL_TIMEOUT for the test, the helper and its children are killed, and
+# the report says that it did not answer instead of hanging.
+
+mkdir -p "$tmp/hangbin" "$tmp/net-state"
+cat > "$tmp/sleepy-tool" <<'EOF'
+#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! >> "$LSW_TEST_LOG.hang.pids"
+wait
+EOF
+chmod 755 "$tmp/sleepy-tool"
+cp "$tmp/sleepy-tool" "$tmp/hangbin/dkms"
+chmod 755 "$tmp/hangbin/dkms"
+printf '# the resolver of the test\nnameserver 9.9.9.9\n' > "$tmp/net-resolv.conf"
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 LSW_NET_RESOLVECTL="$tmp/sleepy-tool" \
+	LSW_NET_STATE_DIR="$tmp/net-state" LSW_NET_RESOLV_CONF="$tmp/net-resolv.conf" \
+	LSW_NET_RESOLVCONF="$tmp/no-resolvconf" "$lsw" net status 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "net status returns when resolvectl hangs" test "$rc" = 0
+check "and says resolvectl did not answer" sh -c \
+	'printf "%s\n" "$1" | grep -qF "resolvectl did not answer within 1 s"' sh "$out"
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung resolvectl is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
+
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$tmp/hangbin:$PATH" "$lsw" doctor 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "doctor returns promptly when dkms hangs" test "$rc" = 2
+check "doctor reports that dkms did not answer" sh -c \
+	'printf "%s\n" "$1" | grep -qF "dkms did not answer within 1 s"' sh "$out"
+check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 13
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung dkms is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
+
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$tmp/hangbin:$PATH" "$lsw" doctor --json 2>/dev/null)
+check "doctor --json reports the timeout too" sh -c '
+	printf "%s\n" "$1" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+s = [c for c in d[\"checks\"] if c[\"name\"] == \"dkms\"][0]
+assert \"did not answer within 1 s\" in s[\"detail\"], s[\"detail\"]
+"' sh "$out"
+
+# ---- a helper that floods stdout, and one that answers slowly --------
+#
+# Captured output is capped at 4 MiB, so a helper that never stops printing
+# is killed with its process group and reported instead of growing memory or
+# waiting for the timeout.  A helper that keeps printing within the cap is
+# still held to the deadline, and a large answer under the cap is kept.
+
+mkdir -p "$tmp/floodbin" "$tmp/slowbin" "$tmp/bigbin"
+cat > "$tmp/floodbin/dkms" <<'EOF'
+#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! >> "$LSW_TEST_LOG.flood.pids"
+exec yes flood
+EOF
+cat > "$tmp/slowbin/dkms" <<'EOF'
+#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! >> "$LSW_TEST_LOG.slow.pids"
+while :; do
+	printf 'still answering\n'
+	sleep 0.05
+done
+EOF
+bju_version=$("$lsw" version | sed -n 's/^bju //p')
+cat > "$tmp/bigbin/dkms" <<EOF
+#!/bin/sh
+head -c 1048576 /dev/zero | tr '\000' x
+echo
+echo "lsw/$bju_version, $(uname -r), x86_64: installed"
+EOF
+chmod 755 "$tmp/floodbin/dkms" "$tmp/slowbin/dkms" "$tmp/bigbin/dkms"
+
+: > "$tmp/log.flood.pids"
+start=$(date +%s%N)
+out=$(timeout 5 bash -c 'ulimit -v 131072; exec env LSW_TOOL_TIMEOUT=3 PATH="$1:$PATH" "$2" doctor' \
+	sh "$tmp/floodbin" "$lsw" 2>"$tmp/flood.err")
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+printf '%s\n' "$out" > "$tmp/flood.out"
+check "doctor returns when a helper floods stdout" test "$rc" = 2
+check "and reports that dkms printed too much output" sh -c \
+	'grep -qF "dkms printed too much output" "$1"' sh "$tmp/flood.out"
+check "with a clear error that names the limit" sh -c \
+	'grep -qF "too much output (limit 4194304 bytes)" "$1"' sh "$tmp/flood.err"
+check "and still has one line per check" test "$(printf "%s\n" "$out" | wc -l)" = 13
+check "without running out of memory" sh -c \
+	'! grep -qiF "out of memory" "$1" && ! grep -qiF "out of memory" "$2"' \
+	sh "$tmp/flood.out" "$tmp/flood.err"
+check "and does not wait for the helper timeout" test "$elapsed_ms" -lt 2000
+check "the flooded dkms and its child are killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.flood.pids"
+
+: > "$tmp/log.slow.pids"
+start=$(date +%s%N)
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$tmp/slowbin:$PATH" "$lsw" doctor 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "doctor still times out a helper that prints slowly" test "$rc" = 2
+check "and says dkms did not answer" sh -c \
+	'printf "%s\n" "$1" | grep -qF "dkms did not answer within 1 s"' sh "$out"
+check "without waiting past the deadline" test "$elapsed_ms" -lt 3000
+check "the slowly printing dkms and its child are killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.slow.pids"
+
+out=$(timeout 5 env PATH="$tmp/bigbin:$PATH" "$lsw" doctor 2>"$tmp/big.err")
+rc=$?
+check "doctor accepts a large answer under the output cap" test "$rc" = 2
+check "and keeps what it printed" sh -c \
+	'printf "%s\n" "$1" | grep -q "ok *dkms: lsw/"' sh "$out"
+check "without saying it was too much output" sh -c \
+	'! grep -qF "too much output" "$1"' sh "$tmp/big.err"
+
 # ---- Secure Boot and the signature of the module --------------------
 
 # doctor reads the EFI variables, the tree of modules, the lockdown file and
@@ -349,6 +486,23 @@ sig_enforce N
 module_file unsigned
 check "without Secure Boot a signature is not needed" \
 	signing_is ok "Secure Boot is off, so lsw.ko need not be signed"
+
+mkdir -p "$tmp/hangmodinfo"
+cp "$tmp/sleepy-tool" "$tmp/hangmodinfo/modinfo"
+chmod 755 "$tmp/hangmodinfo/modinfo"
+: > "$tmp/log.hang.pids"
+start=$(date +%s%N)
+check "without Secure Boot a hung modinfo is reported, not hidden" sh -c '
+	out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 PATH="$2:$PATH" "$1" doctor 2>&1)
+	[ "$(printf "%s\n" "$out" | wc -l)" = 13 ] &&
+	printf "%s\n" "$out" | grep -qF "ok   signing: Secure Boot is off, so lsw.ko need not be signed (modinfo did not answer within 1 s)"' sh "$lsw" "$tmp/hangmodinfo"
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "and does not wait for the 30 s sleep" test "$elapsed_ms" -lt 3000
+check "the hung modinfo is killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.hang.pids"
 
 rm -f "$module"
 check "and a missing module is said, even then" \
@@ -592,22 +746,351 @@ check_status "trace" 0 "$lsw" trace
 check "trace names the prefix" sh -c '"$1" trace | grep -q "^prefix:"' sh "$lsw"
 check_status "trace --json" 0 "$lsw" trace --json
 check "the JSON has a prefix" sh -c '"$1" trace --json | grep -q "\"prefix\":"' sh "$lsw"
+check "the JSON has a log object" sh -c '"$1" trace --json | grep -q "\"log\":{\"path\":"' sh "$lsw"
 check "the JSON is one line" test "$("$lsw" trace --json | wc -l)" = 1
 check_status "channels need a program" 1 "$lsw" trace --channels +relay
 check_status "an argument that is not one" 1 "$lsw" trace nope
+check_status "sample needs a number" 1 "$lsw" trace --sample nope
+check_status "sample refuses a negative time" 1 "$lsw" trace --sample -1
+check_status "sample of zero is allowed" 0 "$lsw" trace --sample 0
 check_status "a program with channels" 0 "$lsw" trace --channels +relay -- cmd
 check "the channels reach wine" grep -q '^+relay$' "$LSW_TEST_LOG.env"
 
 # a process that belongs to a prefix is listed with what it is
 pref=$tmp/trace-prefix
 mkdir -p "$pref"
-WINEPREFIX=$pref bash -c 'exec -a "C:\windows\system32\winedevice.exe" sleep 5' &
+mkdir -p "$XDG_RUNTIME_DIR/lsw"
+chmod 700 "$XDG_RUNTIME_DIR/lsw"
+rm -f "$XDG_RUNTIME_DIR/lsw/trace-prefix.log" "$XDG_RUNTIME_DIR/lsw/trace-prefix.log.1"
+check "trace says when there is no session log" \
+	sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "(no session log)"' sh "$pref" "$lsw"
+cat > "$tmp/check_missing_log.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw, path = sys.argv[1:4]
+out = subprocess.check_output([lsw, "trace", "--json"],
+			      env=dict(os.environ, LSW_PREFIX=prefix), text=True)
+d = json.loads(out)
+log = d["log"]
+assert log == {"path": path, "present": False, "truncated": False, "tail": []}, log
+PY
+check "the missing log is present:false with an empty tail" \
+	python3 "$tmp/check_missing_log.py" "$pref" "$lsw" "$XDG_RUNTIME_DIR/lsw/trace-prefix.log"
+WINEPREFIX=$pref bash -c 'exec -a "C:\\windows\\system32\\winedevice.exe" sleep 5' &
 trace_pid=$!
 sleep 0.2
 check "a driver host is listed" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "driver .*winedevice.exe"' sh "$pref" "$lsw"
 check "and it is in the JSON" sh -c 'LSW_PREFIX=$1 "$2" trace --json | grep -q "\"kind\":\"driver\""' sh "$pref" "$lsw"
+check "a live driver host is sampled by default" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -q "^sample:   250 ms"' sh "$pref" "$lsw"
 kill "$trace_pid" 2>/dev/null
 wait "$trace_pid" 2>/dev/null
+
+# the session log is shown by path and a bounded, sanitized recent tail
+mkdir -p "$XDG_RUNTIME_DIR/lsw"
+chmod 700 "$XDG_RUNTIME_DIR/lsw"
+trace_log=$XDG_RUNTIME_DIR/lsw/trace-prefix.log
+rm -f "$trace_log" "$trace_log.1"
+python3 - "$trace_log" <<'PY'
+import sys
+
+out = []
+for i in range(100):
+    out.append(("old line %03d %s\n" % (i, "a" * 80)).encode())
+out.append(b"far-sentinel\n")
+for i in range(5):
+    out.append(("big %d %s\n" % (i, "b" * 2000)).encode())
+out.append(b"near-sentinel\n")
+out.append(b"recent driver line\n")
+out.append(b"y" * 700 + b"\n")
+out.append(b"ctrl\x01tab\tquote\"slash\\\n")
+out.append(b"bad\xffutf8\x7fend\n")
+open(sys.argv[1], "wb").write(b"".join(out))
+PY
+check "trace names the session log" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "driver log: $3"' sh "$pref" "$lsw" "$trace_log"
+check "trace shows the recent tail" sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "recent driver line"' sh "$pref" "$lsw"
+check "trace marks a truncated tail" sh -c 'LSW_PREFIX=$1 "$2" trace --json | grep -q "\"present\":true"' sh "$pref" "$lsw"
+check "trace sanitizes control bytes in text" \
+	sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "ctrl?tab?quote\"slash\\"' sh "$pref" "$lsw"
+check "trace sanitizes malformed UTF-8 in text" \
+	sh -c 'LSW_PREFIX=$1 "$2" trace | grep -qF "bad?utf8?end"' sh "$pref" "$lsw"
+check "trace hides the far old line in text" \
+	sh -c '! LSW_PREFIX=$1 "$2" trace | grep -qF "far-sentinel"' sh "$pref" "$lsw"
+cat > "$tmp/check_trace_log.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw, path = sys.argv[1:4]
+out = subprocess.check_output([lsw, "trace", "--json"],
+			      env=dict(os.environ, LSW_PREFIX=prefix), text=True)
+d = json.loads(out)
+log = d["log"]
+assert log["path"] == path, log
+assert log["present"] is True, log
+assert log["truncated"] is True, log
+tail = log["tail"]
+assert 0 < len(tail) <= 20, len(tail)
+assert all(len(line) <= 512 for line in tail), [len(x) for x in tail]
+assert "far-sentinel" not in tail, tail
+assert "near-sentinel" in tail, tail
+assert "recent driver line" in tail, tail
+assert any(len(line) == 512 and line.startswith("big ") for line in tail), tail
+assert 'ctrl?tab?quote"slash\\' in tail, tail
+assert "bad?utf8?end" in tail, tail
+assert all(not any(ord(c) < 0x20 or ord(c) == 0x7f for c in line) for line in tail)
+PY
+check "the trace JSON has the 8 KiB tail, line caps and sanitizing" \
+	python3 "$tmp/check_trace_log.py" "$pref" "$lsw" "$trace_log"
+
+python3 - "$trace_log" <<'PY'
+import sys
+
+with open(sys.argv[1], "w") as f:
+    for i in range(30):
+        f.write("line %d\n" % i)
+PY
+cat > "$tmp/check_trace_lines.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw = sys.argv[1:3]
+d = json.loads(subprocess.check_output([lsw, "trace", "--json"],
+				       env=dict(os.environ, LSW_PREFIX=prefix), text=True))
+tail = d["log"]["tail"]
+assert tail == ["line %d" % i for i in range(10, 30)], tail
+assert d["log"]["truncated"] is True, d["log"]
+PY
+check "the trace tail keeps at most 20 lines" python3 "$tmp/check_trace_lines.py" "$pref" "$lsw"
+
+# NUL bytes become '?' and do not hide the lines after them; a complete line at
+# the start of the 8 KiB window is kept
+python3 - "$trace_log" <<'PY'
+import sys
+
+with open(sys.argv[1], "wb") as f:
+    f.write(b"before\nfoo\x00bar\nafter-nul-line\n")
+PY
+cat > "$tmp/check_trace_nul.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw = sys.argv[1:3]
+d = json.loads(subprocess.check_output([lsw, "trace", "--json"],
+				       env=dict(os.environ, LSW_PREFIX=prefix), text=True))
+assert d["log"]["tail"] == ["before", "foo?bar", "after-nul-line"], d["log"]
+PY
+check "NUL bytes are sanitized and later lines are kept" \
+	python3 "$tmp/check_trace_nul.py" "$pref" "$lsw"
+
+python3 - "$trace_log" <<'PY'
+import sys
+
+window = b"BOUNDARY-FIRST\n" + b"x" * (8192 - 15 - 1) + b"\n"
+assert len(window) == 8192
+open(sys.argv[1], "wb").write(b"prefix line\n" + window)
+PY
+cat > "$tmp/check_trace_boundary.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw = sys.argv[1:3]
+d = json.loads(subprocess.check_output([lsw, "trace", "--json"],
+				       env=dict(os.environ, LSW_PREFIX=prefix), text=True))
+tail = d["log"]["tail"]
+assert "BOUNDARY-FIRST" in tail, tail
+assert d["log"]["truncated"] is True, d["log"]
+PY
+check "a line at the 8 KiB window boundary is kept" \
+	python3 "$tmp/check_trace_boundary.py" "$pref" "$lsw"
+
+# a symlinked log and a FIFO are not read, and an unsafe runtime dir is refused
+printf 'VICTIM-SECRET\n' > "$tmp/victim"
+rm -f "$trace_log"
+ln -s "$tmp/victim" "$trace_log"
+check "a symlinked log is not followed" sh -c '
+	out=$(LSW_PREFIX=$1 "$2" trace --json)
+	printf "%s\n" "$out" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+assert d[\"log\"][\"present\"] is False, d[\"log\"]
+assert d[\"log\"][\"tail\"] == [], d[\"log\"]
+" && ! printf "%s" "$out" | grep -q VICTIM-SECRET
+' sh "$pref" "$lsw"
+check "and its target is untouched" test "$(cat "$tmp/victim")" = "VICTIM-SECRET"
+rm -f "$trace_log"
+mkfifo "$trace_log"
+check "a FIFO log does not hang trace" \
+	sh -c 'timeout 5 env LSW_PREFIX="$1" "$2" trace --json > "$3"' sh "$pref" "$lsw" "$tmp/fifo.json"
+check "and is reported as absent" python3 -c '
+import json
+d = json.load(open("'"$tmp/fifo.json"'"))
+assert d["log"]["present"] is False, d["log"]
+assert d["log"]["tail"] == [], d["log"]
+'
+rm -f "$trace_log"
+
+bad_runtime=$tmp/bad-runtime
+mkdir -p "$bad_runtime/lsw"
+chmod 777 "$bad_runtime/lsw"
+printf 'UNSAFE-SECRET\n' > "$bad_runtime/lsw/trace-prefix.log"
+check "an unsafe runtime dir is not read" sh -c '
+	out=$(XDG_RUNTIME_DIR=$1 LSW_PREFIX=$2 "$3" trace --json)
+	printf "%s\n" "$out" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+assert d[\"log\"][\"present\"] is False, d[\"log\"]
+assert d[\"log\"][\"tail\"] == [], d[\"log\"]
+" && ! printf "%s" "$out" | grep -q UNSAFE-SECRET
+' sh "$bad_runtime" "$pref" "$lsw"
+
+# driver hosts and their threads: idle, burning CPU, stuck, stopped, capped
+fake_proc=$tmp/proc
+clk=$(getconf CLK_TCK 2>/dev/null || echo 100)
+sample=1000
+high=$((clk * sample * 95 / 100000))
+low=$((clk * sample * 78 / 100000))
+fake_stat() {	# pid comm state utime stime starttime file
+	printf '%s (%s) %s 1 1 1 0 -1 4194304 0 0 0 0 %s %s 0 20 0 1 0 100 %s 1 0\n' \
+		"$1" "$2" "$3" "$4" "$5" "$6" > "$7"
+}
+for fp in 4101 4102 4103 4212 4203 4204 4206 4207 4208 4209; do
+	mkdir -p "$fake_proc/$fp"
+	printf 'C:\\windows\\system32\\winedevice.exe\0' > "$fake_proc/$fp/cmdline"
+	printf 'WINEPREFIX=%s\0' "$pref" > "$fake_proc/$fp/environ"
+done
+mkdir -p "$fake_proc/4101/task/4101" "$fake_proc/4102/task/4102" \
+	"$fake_proc/4103/task/4103" "$fake_proc/4212/task/4212" \
+	"$fake_proc/4203/task/4203" "$fake_proc/4204/task/42041" \
+	"$fake_proc/4204/task/42042" "$fake_proc/4209/task/42091"
+mkdir -p "$fake_proc/4206/task"
+for i in $(seq 1 40); do
+	mkdir -p "$fake_proc/4206/task/$((420600 + i))"
+done
+fake_idle() {
+	fake_stat 4101 winedevice.exe S 10 5 1000 "$fake_proc/4101/stat"
+	fake_stat 4101 winedevice.exe S 10 5 1000 "$fake_proc/4101/task/4101/stat"
+	fake_stat 4102 winedevice.exe R 0 0 1000 "$fake_proc/4102/stat"
+	fake_stat 4102 winedevice.exe R 0 0 1000 "$fake_proc/4102/task/4102/stat"
+	fake_stat 4212 winedevice.exe R 0 0 1000 "$fake_proc/4212/stat"
+	fake_stat 4212 winedevice.exe R 0 0 1000 "$fake_proc/4212/task/4212/stat"
+	fake_stat 4103 winedevice.exe D 5 0 1000 "$fake_proc/4103/stat"
+	fake_stat 4103 winedevice.exe D 5 0 1000 "$fake_proc/4103/task/4103/stat"
+	fake_stat 4203 winedevice.exe T 0 0 1000 "$fake_proc/4203/stat"
+	fake_stat 4203 winedevice.exe T 0 0 1000 "$fake_proc/4203/task/4203/stat"
+	fake_stat 4204 winedevice.exe R 0 0 1000 "$fake_proc/4204/stat"
+	fake_stat 42041 winedevice.exe R 0 0 1000 "$fake_proc/4204/task/42041/stat"
+	fake_stat 42042 winedevice.exe R 0 0 1000 "$fake_proc/4204/task/42042/stat"
+	fake_stat 4206 winedevice.exe S 0 0 1000 "$fake_proc/4206/stat"
+	for i in $(seq 1 40); do
+		fake_stat "$((420600 + i))" winedevice.exe S 0 0 1000 \
+			"$fake_proc/4206/task/$((420600 + i))/stat"
+	done
+	fake_stat 4207 winedevice.exe D 0 0 1000 "$fake_proc/4207/stat"
+	fake_stat 4208 winedevice.exe D 0 0 1000 "$fake_proc/4208/stat"
+	fake_stat 4209 winedevice.exe S 0 0 1000 "$fake_proc/4209/stat"
+	fake_stat 42091 winedevice.exe D 0 0 1000 "$fake_proc/4209/task/42091/stat"
+}
+fake_advance() {
+	fake_stat 4102 winedevice.exe R "$high" 0 1000 "$fake_proc/4102/stat"
+	fake_stat 4102 winedevice.exe R "$high" 0 1000 "$fake_proc/4102/task/4102/stat"
+	fake_stat 4212 winedevice.exe R "$low" 0 1000 "$fake_proc/4212/stat"
+	fake_stat 4212 winedevice.exe R "$low" 0 1000 "$fake_proc/4212/task/4212/stat"
+	fake_stat 4204 winedevice.exe R "$high" 0 1000 "$fake_proc/4204/stat"
+	fake_stat 42041 winedevice.exe R "$high" 0 1000 "$fake_proc/4204/task/42041/stat"
+	fake_stat 42042 winedevice.exe S 0 0 1000 "$fake_proc/4204/task/42042/stat"
+	rm -f "$fake_proc/4207/stat"
+	fake_stat 4208 winedevice.exe D "$high" 0 2000 "$fake_proc/4208/stat"
+	fake_stat 42091 winedevice.exe D "$high" 0 2000 "$fake_proc/4209/task/42091/stat"
+}
+fake_idle
+( sleep 0.5; fake_advance ) &
+spike=$!
+trace_text=$(LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --sample "$sample" 2>&1)
+wait "$spike"
+check "trace warns of a driver host burning CPU" sh -c 'printf "%s\n" "$1" | grep -q "warning:.*burning CPU"' sh "$trace_text"
+check "and of one stuck in state D" sh -c 'printf "%s\n" "$1" | grep -q "warning:.*stuck (state D)"' sh "$trace_text"
+check "the thread state is shown" sh -c 'printf "%s\n" "$1" | grep -q "thread 4103: state D"' sh "$trace_text"
+check "the idle driver host is shown too" sh -c 'printf "%s\n" "$1" | grep -q "thread 4101: state S"' sh "$trace_text"
+check "a T-state process is stopped, with its thread line" \
+	sh -c 'printf "%s\n" "$1" | grep -q "thread 4203: state T" && printf "%s\n" "$1" | grep -q "warning:.*stopped (state T)"' sh "$trace_text"
+check "the process warning names its busy thread and the thread line is shown" \
+	sh -c 'printf "%s\n" "$1" | grep -q "warning:.*thread 42041 burning CPU" && printf "%s\n" "$1" | grep -q "thread 42041: state R" && printf "%s\n" "$1" | grep -q "thread 42042: state S"' sh "$trace_text"
+fake_idle
+( sleep 0.5; fake_advance ) &
+spike=$!
+LSW_PROC_ROOT=$fake_proc LSW_PREFIX=$pref "$lsw" trace --json --sample "$sample" > "$tmp/trace_proc.json" 2>&1
+wait "$spike"
+cat > "$tmp/check_trace_proc.py" <<'PY'
+import json, os, sys
+
+d = json.load(open(sys.argv[1]))
+clk = os.sysconf("SC_CLK_TCK")
+assert d["sample_ms"] == 1000, d["sample_ms"]
+procs = {p["pid"]: p for p in d["processes"]}
+idle, busy, stuck = procs[4101], procs[4102], procs[4103]
+assert idle["kind"] == busy["kind"] == stuck["kind"] == "driver"
+assert idle["state"] == "S" and idle["sampled"] is True
+assert idle["busy"] is False and idle["stuck"] is False
+assert idle["cpu_ms"] == 15 * 1000 // clk, (idle["cpu_ms"], clk)
+assert idle["threads"][0]["cpu_ms"] == 15 * 1000 // clk, idle["threads"][0]
+assert 80 <= busy["cpu_percent"] < 99, busy
+assert busy["state"] == "R" and busy["sampled"] is True
+assert busy["busy"] is True and busy["cpu_percent"] >= 80, busy
+assert "burning CPU" in busy["warning"], busy
+assert any(t["busy"] and "burning CPU" in t["warning"] for t in busy["threads"]), busy["threads"]
+low = procs[4212]
+assert low["busy"] is False and 70 < low["cpu_percent"] < 80, low
+assert "burning" not in low["warning"], low
+assert stuck["state"] == "D" and stuck["stuck"] is True and stuck["busy"] is False
+assert "stuck" in stuck["warning"], stuck
+assert any(t["tid"] == 4103 and t["state"] == "D" and t["stuck"] for t in stuck["threads"]), stuck["threads"]
+stopped = procs[4203]
+assert stopped["state"] == "T" and stopped["stuck"] is False and stopped["busy"] is False, stopped
+assert "stopped (state T)" in stopped["warning"], stopped
+assert any(t["tid"] == 4203 and t["state"] == "T" and not t["stuck"] and
+           "stopped" in t["warning"] for t in stopped["threads"]), stopped["threads"]
+multi = procs[4204]
+by_tid = {t["tid"]: t for t in multi["threads"]}
+assert set(by_tid) == {42041, 42042}, by_tid
+assert by_tid[42041]["busy"] is True and by_tid[42041]["cpu_percent"] >= 80
+assert by_tid[42042]["busy"] is False and by_tid[42042]["cpu_percent"] < 80
+assert multi["busy"] is True and multi["cpu_percent"] >= 80, multi
+assert "thread 42041 burning CPU" in multi["warning"], multi
+cap = procs[4206]
+assert len(cap["threads"]) == 32, len(cap["threads"])
+exited = procs[4207]
+assert exited["state"] == "?" and exited["sampled"] is False, exited
+assert exited["cpu_ms"] == 0 and exited["busy"] is False and exited["stuck"] is False, exited
+assert exited["warning"] == "" and exited["threads"] == [], exited
+reused = procs[4208]
+assert reused["state"] == "?" and reused["sampled"] is False, reused
+assert reused["cpu_ms"] == 0 and reused["busy"] is False and reused["stuck"] is False, reused
+assert reused["warning"] == "", reused
+thread_reuse = procs[4209]
+assert thread_reuse["state"] == "S" and thread_reuse["sampled"] is True, thread_reuse
+t = [t for t in thread_reuse["threads"] if t["tid"] == 42091][0]
+assert t["state"] == "?" and t["cpu_ms"] == 0, t
+assert t["busy"] is False and t["stuck"] is False and t["warning"] == "", t
+PY
+check "the trace JSON separates idle, busy, low, stuck, stopped and reused states" python3 "$tmp/check_trace_proc.py" "$tmp/trace_proc.json"
+
+fake_idle
+cat > "$tmp/check_trace_sample0.py" <<'PY'
+import json, os, subprocess, sys
+
+prefix, lsw, proc = sys.argv[1:4]
+env = dict(os.environ, LSW_PREFIX=prefix, LSW_PROC_ROOT=proc)
+d = json.loads(subprocess.check_output([lsw, "trace", "--json", "--sample", "0"], env=env, text=True))
+assert d["sample_ms"] == 0, d["sample_ms"]
+procs = {p["pid"]: p for p in d["processes"]}
+assert procs[4103]["state"] == "D", procs[4103]
+for p in d["processes"]:
+    assert p["sampled"] is False, p
+    assert p["cpu_percent"] == 0, p
+    assert p["busy"] is False and p["stuck"] is False, p
+    assert p["warning"] == "", p
+    for t in p["threads"]:
+        assert t["cpu_percent"] == 0 and t["busy"] is False and t["stuck"] is False, t
+        assert t["warning"] == "", t
+text = subprocess.check_output([lsw, "trace", "--sample", "0"], env=env, text=True)
+assert "warning:" not in text and "sample:" not in text, text
+PY
+check "sample 0 disables sampling and its warnings" python3 "$tmp/check_trace_sample0.py" "$pref" "$lsw" "$fake_proc"
 # ---- the devices of another machine ---------------------------------
 
 # vhci-hcd is not loaded and usbip is not run for real; a directory that looks
@@ -710,8 +1193,151 @@ check "net status reports why resolvectl failed" env PATH="$tmp/net-status:$PATH
 
 inst=$tmp/install
 mkdir -p "$inst/home" "$inst/dev" "$inst/root" "$inst/dl" "$inst/from" \
-	 "$inst/from-bad" "$inst/from-nosum" "$inst/modules/$(uname -r)/build"
+	 "$inst/from-bad" "$inst/from-nosum" "$inst/modules/$(uname -r)/build" \
+	 "$inst/os"
 : > "$inst/modules/$(uname -r)/build/Makefile"
+
+# os-release of the machines the install tests pretend to be, so the host's own
+# /etc/os-release never decides what these runs do
+cat > "$inst/os/cachyos" <<'EOF'
+NAME="CachyOS Linux"
+PRETTY_NAME="CachyOS"
+ID=cachyos
+ID_LIKE=arch
+VERSION_ID=rolling
+EOF
+cat > "$inst/os/arch" <<'EOF'
+NAME="Arch Linux"
+PRETTY_NAME="Arch Linux"
+ID=arch
+VERSION_ID=rolling
+EOF
+cat > "$inst/os/debian12" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION="12 (bookworm)"
+VERSION_CODENAME=bookworm
+ID=debian
+EOF
+cat > "$inst/os/debian11" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 11 (bullseye)"
+NAME="Debian GNU/Linux"
+VERSION_ID="11"
+VERSION="11 (bullseye)"
+VERSION_CODENAME=bullseye
+ID=debian
+EOF
+cat > "$inst/os/debian12-nocodename" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+ID=debian
+EOF
+cat > "$inst/os/debian12-emptycodename" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION_CODENAME=
+ID=debian
+EOF
+cat > "$inst/os/debian13" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 13 (trixie)"
+NAME="Debian GNU/Linux"
+VERSION_ID="13"
+VERSION="13 (trixie)"
+VERSION_CODENAME=trixie
+ID=debian
+EOF
+cat > "$inst/os/debian-sid" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux sid"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION_CODENAME=sid
+ID=debian
+EOF
+cat > "$inst/os/debian-noversion" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_CODENAME=bookworm
+ID=debian
+EOF
+cat > "$inst/os/raspbian12" <<'EOF'
+PRETTY_NAME="Raspbian GNU/Linux 12 (bookworm)"
+NAME="Raspbian GNU/Linux"
+VERSION_ID="12"
+VERSION_CODENAME=bookworm
+ID=raspbian
+ID_LIKE="ubuntu debian"
+EOF
+cat > "$inst/os/debian12-noid" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+VERSION_ID="12"
+VERSION_CODENAME=bookworm
+EOF
+cat > "$inst/os/debian12-emptyid" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+ID=
+VERSION_ID="12"
+VERSION_CODENAME=bookworm
+EOF
+cat > "$inst/os/debian12-emptyversion" <<'EOF'
+PRETTY_NAME="Debian GNU/Linux 12 (bookworm)"
+NAME="Debian GNU/Linux"
+ID=debian
+VERSION_ID=
+VERSION_CODENAME=bookworm
+EOF
+cat > "$inst/os/ubuntu2404-conflict" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION_CODENAME=trixie
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/ubuntu2404" <<'EOF'
+PRETTY_NAME="Ubuntu 24.04.1 LTS"
+NAME="Ubuntu"
+VERSION_ID="24.04"
+VERSION="24.04.1 LTS (Noble Numbat)"
+VERSION_CODENAME=noble
+ID=ubuntu
+ID_LIKE=debian
+EOF
+cat > "$inst/os/linuxmint22" <<'EOF'
+PRETTY_NAME="Linux Mint 22"
+NAME="Linux Mint"
+VERSION_ID="22"
+VERSION_CODENAME=wilma
+ID=linuxmint
+ID_LIKE="ubuntu debian"
+EOF
+cat > "$inst/os/unknown" <<'EOF'
+PRETTY_NAME="Mystery Linux 1"
+NAME="Mystery Linux"
+ID=mystery
+VERSION_ID=1
+EOF
+cat > "$inst/os/unknown-noid" <<'EOF'
+PRETTY_NAME="Mystery Linux 1"
+NAME="Mystery Linux"
+EOF
+cat > "$inst/os/unknown-empty" <<'EOF'
+PRETTY_NAME="Mystery Linux 1"
+NAME="Mystery Linux"
+ID=
+VERSION_ID=
+VERSION_CODENAME=
+EOF
+cat > "$inst/os/fedora" <<'EOF'
+PRETTY_NAME="Fedora Linux 41"
+NAME="Fedora Linux"
+ID=fedora
+VERSION_ID=41
+EOF
 
 # what every run needs, and the two programs that answer for Secure Boot and root
 install_bin() {	# dir
@@ -800,27 +1426,50 @@ EOF
 	chmod 755 "$1/apt-get" "$1/dpkg-query"
 }
 
-install_bin "$inst/arch"; install_pacman "$inst/arch"
-install_bin "$inst/deb";  install_apt "$inst/deb"
-install_bin "$inst/none"
-install_bin "$inst/dnf"
+install_os() {	# dir name
+	cp "$inst/os/$2" "$1/os-release"
+}
+
+install_bin "$inst/arch"; install_pacman "$inst/arch"; install_os "$inst/arch" cachyos
+install_bin "$inst/archlinux"; install_pacman "$inst/archlinux"; install_os "$inst/archlinux" arch
+install_bin "$inst/deb";  install_apt "$inst/deb"; install_os "$inst/deb" debian12
+install_bin "$inst/deb11"; install_apt "$inst/deb11"; install_os "$inst/deb11" debian11
+install_bin "$inst/deb12nc"; install_apt "$inst/deb12nc"; install_os "$inst/deb12nc" debian12-nocodename
+install_bin "$inst/deb12ec"; install_apt "$inst/deb12ec"; install_os "$inst/deb12ec" debian12-emptycodename
+install_bin "$inst/deb13"; install_apt "$inst/deb13"; install_os "$inst/deb13" debian13
+install_bin "$inst/debsid"; install_apt "$inst/debsid"; install_os "$inst/debsid" debian-sid
+install_bin "$inst/debnov"; install_apt "$inst/debnov"; install_os "$inst/debnov" debian-noversion
+install_bin "$inst/raspbian"; install_apt "$inst/raspbian"; install_os "$inst/raspbian" raspbian12
+install_bin "$inst/debnoid"; install_apt "$inst/debnoid"; install_os "$inst/debnoid" debian12-noid
+install_bin "$inst/debemptyid"; install_apt "$inst/debemptyid"; install_os "$inst/debemptyid" debian12-emptyid
+install_bin "$inst/debemptyver"; install_apt "$inst/debemptyver"; install_os "$inst/debemptyver" debian12-emptyversion
+install_bin "$inst/ubuntu"; install_apt "$inst/ubuntu"; install_os "$inst/ubuntu" ubuntu2404
+install_bin "$inst/ubuntuconflict"; install_apt "$inst/ubuntuconflict"; install_os "$inst/ubuntuconflict" ubuntu2404-conflict
+install_bin "$inst/mint"; install_apt "$inst/mint"; install_os "$inst/mint" linuxmint22
+install_bin "$inst/unknown"; install_apt "$inst/unknown"; install_os "$inst/unknown" unknown
+install_bin "$inst/unknownnoid"; install_apt "$inst/unknownnoid"; install_os "$inst/unknownnoid" unknown-noid
+install_bin "$inst/unknownempty"; install_apt "$inst/unknownempty"; install_os "$inst/unknownempty" unknown-empty
+install_bin "$inst/noosapt"; install_apt "$inst/noosapt"
+install_bin "$inst/none"; install_os "$inst/none" fedora
+install_bin "$inst/noos"
+install_bin "$inst/dnf"; install_os "$inst/dnf" fedora
 printf '#!/bin/sh\nexit 1\n' > "$inst/dnf/dnf"
 chmod 755 "$inst/dnf/dnf"
-install_bin "$inst/arm"
+install_bin "$inst/arm"; install_os "$inst/arm" cachyos
 rm -f "$inst/arm/uname"
 printf '#!/bin/sh\n[ "$1" = -m ] && { echo aarch64; exit 0; }\nexec %s "$@"\n' \
 	"$(command -v uname)" > "$inst/arm/uname"
 chmod 755 "$inst/arm/uname"
-install_bin "$inst/nosudo"; install_pacman "$inst/nosudo"; rm -f "$inst/nosudo/sudo"
-install_bin "$inst/nofetch"; install_pacman "$inst/nofetch"; rm -f "$inst/nofetch/curl"
+install_bin "$inst/nosudo"; install_pacman "$inst/nosudo"; install_os "$inst/nosudo" cachyos; rm -f "$inst/nosudo/sudo"
+install_bin "$inst/nofetch"; install_pacman "$inst/nofetch"; install_os "$inst/nofetch" cachyos; rm -f "$inst/nofetch/curl"
 # a machine whose sha256sum warns on stderr, as a wrapper around coreutils might
-install_bin "$inst/warn"; install_apt "$inst/warn"
+install_bin "$inst/warn"; install_apt "$inst/warn"; install_os "$inst/warn" debian12
 rm -f "$inst/warn/sha256sum"
 printf '#!/bin/sh\necho "warning: config-file modified" >&2\nexec %s "$@"\n' \
 	"$(command -v sha256sum)" > "$inst/warn/sha256sum"
 chmod 755 "$inst/warn/sha256sum"
 # and one whose uname does
-install_bin "$inst/warnuname"; install_pacman "$inst/warnuname"
+install_bin "$inst/warnuname"; install_pacman "$inst/warnuname"; install_os "$inst/warnuname" cachyos
 rm -f "$inst/warnuname/uname"
 printf '#!/bin/sh\necho "warning: config-file modified" >&2\nexec %s "$@"\n' \
 	"$(command -v uname)" > "$inst/warnuname/uname"
@@ -894,6 +1543,7 @@ install_run() {	# machine arguments...
 	env PATH="$machine" HOME="$inst/home" XDG_CACHE_HOME="$FAKE_CACHE" \
 		XDG_DATA_HOME="$inst/data" XDG_CONFIG_HOME="$inst/config" \
 		LSW_TEST_LOG="$inst/log" LSW_MODULES_DIR="$FAKE_MODULES" \
+		LSW_OS_RELEASE="$machine/os-release" \
 		LSW_DEVICE="$inst/dev/lsw" LSW_ROOT="$inst/root" \
 		FAKE_RELEASE="$FAKE_RELEASE_DIR" FAKE_SB="$FAKE_SB" \
 		FAKE_USER="$FAKE_USER" FAKE_DKMS="$FAKE_DKMS" \
@@ -945,8 +1595,9 @@ fi
 # ---- what bju install finds -----------------------------------------
 
 install_reset
-install_run_status "Arch, headers, nothing installed" 0 "$inst/arch" --check --version 0.1.0
+install_run_status "Arch derivative, headers, nothing installed" 0 "$inst/arch" --check --version 0.1.0
 check "it found pacman" said '\(pacman\)'
+check "it read the distribution" said '^system: +CachyOS \(pacman\), .*cachyos'
 check "it found the headers" said 'headers present'
 check "it read Secure Boot" said '^secure boot: off'
 check "it names the release" said '^plan:     download v0\.1\.0'
@@ -1032,12 +1683,138 @@ FAKE_DKMS=
 rm -rf "$inst/root/0.1.0" "$inst/root/current"
 
 install_reset
-install_run_status "Debian, the two .debs" 0 "$inst/deb" --check --version 0.1.0
+install_run_status "Arch Linux" 0 "$inst/archlinux" --check --version 0.1.0
+check "it found pacman" said '\(pacman\)'
+check "it read the distribution" said '^system: +Arch Linux \(pacman\), .*arch rolling'
+check "it plans the Arch package" said '(sudo )?pacman -U .*baijiu-0\.1\.0-<pkgrel>-x86_64\.pkg\.tar\.zst'
+
+install_reset
+install_run_status "Debian 12, the two .debs" 0 "$inst/deb" --check --version 0.1.0
 check "it found apt-get" said '\(apt-get\)'
+check "it read the distribution" said '^system: .* \(apt-get\), .*debian 12 \(bookworm\)'
 check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
 
 install_reset
+install_run_status "Debian 12 without a codename, the two .debs" 0 "$inst/deb12nc" --check --version 0.1.0
+check "it found apt-get" said '\(apt-get\)'
+check "the system line has no empty parentheses" said '^system: .*\(apt-get\), .*debian 12$'
+check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
+check "it does not refuse Debian 12" said_not 'is not Debian 12'
+
+install_reset
+install_run_status "Debian 12 with an empty codename, the two .debs" 0 "$inst/deb12ec" --check --version 0.1.0
+check "an empty codename is absent" said '^system: .*\(apt-get\), .*debian 12$'
+check "it does not print empty parentheses" said_not 'debian 12 \(\)'
+check "it would install both .debs" said '(sudo )?apt-get install .*baijiu_0\.1\.0_amd64\.deb .*baijiu-dkms_0\.1\.0_amd64\.deb'
+
+install_reset
+install_run_status "Debian 11 is not Debian 12" 0 "$inst/deb11" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 11 .* \(debian 11\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian 13 is not Debian 12" 0 "$inst/deb13" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 13 .* \(debian 13\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "a conflicting codename is not Debian 12" 0 "$inst/debsid" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux sid \(debian 12\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian without a VERSION_ID is not Debian 12" 0 "$inst/debnov" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux \(bookworm\) \(debian\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "a derivative claiming Debian 12 is not Debian 12" 0 "$inst/raspbian" --check --version 0.1.0
+check "it names its own id and version" said 'Raspbian GNU/Linux 12 .* \(raspbian 12\) is not Debian 12'
+check "ID_LIKE does not make it Debian" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and offers --from for a matching .deb" said 'bju install --from FILE'
+
+install_reset
+install_run_status "Debian 12 with no ID is not Debian 12" 0 "$inst/debnoid" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian 12 with an empty ID is not Debian 12" 0 "$inst/debemptyid" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Debian 12 with an empty VERSION_ID is not Debian 12" 0 "$inst/debemptyver" --check --version 0.1.0
+check "it says why" said 'Debian GNU/Linux 12 \(bookworm\) \(debian\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "Ubuntu 24.04 is not Debian 12" 0 "$inst/ubuntu" --check --version 0.1.0
+check "it says so, as Ubuntu 24.04 (noble)" said 'Ubuntu 24\.04 \(noble\) is not Debian 12'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it names the noble artifact" said 'baijiu-deb-noble'
+check "it offers --from for one" said 'bju install --from FILE'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and says the bundle has no module" said 'without the kernel module'
+check "the system line names ubuntu 24.04" said '^system: .*ubuntu 24\.04 \(noble\)'
+
+install_reset
+install_run_status "Ubuntu 24.04 with a conflicting codename is not noble" 0 "$inst/ubuntuconflict" --check --version 0.1.0
+check "it gives the generic refusal" said 'Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) is not Debian 12'
+check "it does not name the noble artifact" said_not 'baijiu-deb-noble'
+check "the bookworm .debs are not planned" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "an apt derivative is not Debian 12" 0 "$inst/mint" --check --version 0.1.0
+check "it names its own id and version" said 'Linux Mint 22 \(linuxmint 22\) is not Debian 12'
+check "ID_LIKE does not make it Debian" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and offers --from for a matching .deb" said 'bju install --from FILE'
+
+install_reset
+install_run_status "an unknown apt distribution is not Debian 12" 0 "$inst/unknown" --check --version 0.1.0
+check "it names its own id and version" said 'Mystery Linux 1 \(mystery 1\) is not Debian 12'
+check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "an apt machine without ID or VERSION_ID is not Debian 12" 0 "$inst/unknownnoid" --check --version 0.1.0
+check "it names it without empty fields" said '^system: +Mystery Linux 1 \(apt-get\), x86_64$'
+check "it gives the generic refusal" said 'Mystery Linux 1 is not Debian 12'
+check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "an apt machine with empty os-release fields is not Debian 12" 0 "$inst/unknownempty" --check --version 0.1.0
+check "it names it without empty fields" said '^system: +Mystery Linux 1 \(apt-get\), x86_64$'
+check "it gives the generic refusal" said 'Mystery Linux 1 is not Debian 12'
+check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "an apt machine with no os-release is not Debian 12" 0 "$inst/noosapt" --check --version 0.1.0
+check "it calls the system Linux" said '^system: +Linux \(apt-get\), x86_64$'
+check "it gives the generic refusal" said 'Linux is not Debian 12'
+check "it does not plan the bookworm .debs" said_not 'baijiu_0\.1\.0_amd64\.deb'
+check "it plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
+install_run_status "no os-release at all" 0 "$inst/noos" --check --version 0.1.0
+check "it calls the system Linux" said '^system: +Linux \(no package manager\)'
+check "and still plans the portable bundle" said 'unpack .*/baijiu-0\.1\.0-x86_64\.tar\.zst'
+
+install_reset
 install_run_status "dnf has no package of ours" 0 "$inst/dnf" --check --version 0.1.0
+check "it read the distribution" said '^system: .*fedora 41'
 check "so the portable bundle" said 'unpack .*baijiu-0\.1\.0-x86_64\.tar\.zst'
 check "and its install.sh" said 'run .*/baijiu-0\.1\.0/install\.sh'
 install_run_status "no package manager at all" 0 "$inst/none" --check --version 0.1.0
@@ -1137,6 +1914,31 @@ check "apt-get ran with both .debs" ran "apt-get install $inst/cache/lsw/install
 check "the module is loaded" said 'is installed, and lsw\.ko is loaded'
 FAKE_LOAD=
 
+rm -rf "$inst/data" "$inst/home"
+mkdir -p "$inst/home"
+install_reset
+install_run_status "Ubuntu 24.04 installs the portable bundle, not bookworm .debs" 0 \
+	"$inst/ubuntu" --version 0.1.0
+check "it says why the .debs are not used" said 'Ubuntu 24\.04 \(noble\) is not Debian 12'
+check "no .deb was downloaded" ran_not 'releases/download/v0\.1\.0/baijiu.*\.deb'
+check "apt-get did not run" ran_not 'apt-get install'
+check "the portable bundle was downloaded" ran 'releases/download/v0\.1\.0/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and installed for this user" said 'is installed for this user'
+
+rm -rf "$inst/data" "$inst/home"
+mkdir -p "$inst/home"
+FAKE_CACHE=$inst/cache-noid
+rm -rf "$inst/cache-noid"
+install_reset
+install_run_status "an apt machine with no ID installs the portable bundle, not bookworm .debs" 0 \
+	"$inst/debnoid" --version 0.1.0
+check "it says why the .debs are not used" said 'Debian GNU/Linux 12 \(bookworm\) is not Debian 12'
+check "no .deb was downloaded" ran_not 'releases/download/v0\.1\.0/baijiu.*\.deb'
+check "apt-get did not run" ran_not 'apt-get install'
+check "the portable bundle was downloaded" ran 'releases/download/v0\.1\.0/baijiu-0\.1\.0-x86_64\.tar\.zst'
+check "and installed for this user" said 'is installed for this user'
+FAKE_CACHE=$inst/cache
+
 # ---- a file instead of a release ------------------------------------
 
 install_reset
@@ -1191,6 +1993,14 @@ FAKE_LOAD=1
 install_run_status "a sha256sum that warns on stderr" 0 "$inst/warn" \
 	--from "$inst/from/baijiu_0.1.0_amd64.deb"
 check "the digest was still checked" said 'baijiu_0\.1\.0_amd64\.deb is the one in SHA256SUMS'
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a .deb named with --from on Ubuntu 24.04 is installed as given" 0 \
+	"$inst/ubuntu" --from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "it notes the machine is not Debian 12" said 'note: Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) is not Debian 12'
+check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
 FAKE_LOAD=
 
 install_reset

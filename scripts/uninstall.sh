@@ -42,8 +42,11 @@ rm -f "$DESTDIR/usr/bin/bju" "$DESTDIR/usr/bin/bju-session" \
 	"$DESTDIR/usr/lib/modules-load.d/lsw.conf" \
 	"$DESTDIR/usr/share/applications/bju.desktop" "$DESTDIR/usr/share/applications/lsw.desktop" \
 	"$DESTDIR/usr/lib/systemd/user/lsw-session@.service" \
+	"$DESTDIR/usr/lib/systemd/system/lsw-net-reconcile.service" \
+	"$DESTDIR/usr/lib/systemd/system/sysinit.target.wants/lsw-net-reconcile.service" \
 	"$DESTDIR/etc/modprobe.d/lsw.conf" \
 	"$DESTDIR/etc/udev/rules.d/70-lsw.rules"
+rmdir "$DESTDIR/usr/lib/systemd/system/sysinit.target.wants" 2>/dev/null || true
 rm -rf "$DESTDIR/usr/src"/lsw-*
 if [ -z "$DESTDIR" ]; then
 	find /lib/modules -name 'lsw.ko*' -delete 2>/dev/null || true
