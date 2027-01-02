@@ -2810,7 +2810,11 @@ enum {
 enum { ART_NONE, ART_DEB, ART_PKG, ART_BUNDLE, ART_SOURCE };
 
 struct system {
-	char *name;		/* PRETTY_NAME of /etc/os-release */
+	char *name;		/* PRETTY_NAME of os-release */
+	char *id;		/* ID of os-release, as in debian or ubuntu */
+	char *version;		/* VERSION_ID of os-release, as in 12 or 24.04 */
+	char *codename;		/* VERSION_CODENAME of os-release, as in bookworm */
+	char *id_like;		/* ID_LIKE of os-release */
 	char *machine;		/* uname -m; a fake uname can stand in for it */
 	char *release;		/* uname -r */
 	const char *manager;	/* "pacman", "apt-get", "dnf", "rpm", or NULL */
@@ -2827,37 +2831,193 @@ struct artifacts {
 	char *dkms;		/* baijiu-dkms, when there are headers to build it */
 };
 
-/* What /etc/os-release calls the distribution; the quotes are its own. */
-static char *os_name(void)
+/*
+ * A value of os-release, without the quotes that format allows and with the
+ * escapes of a double-quoted value resolved.  The file is not shell code here:
+ * only its simple KEY=VALUE lines are read.
+ */
+static char *os_value(const char *raw)
 {
-	FILE *f = fopen("/etc/os-release", "re");
-	char line[256], *pretty = NULL, *name = NULL;
+	size_t n = strlen(raw);
+	char quote = 0, *out, *p, *q;
 
+	if (n >= 2 && (raw[0] == '"' || raw[0] == '\'')) {
+		quote = raw[0];
+		if (raw[n - 1] != quote)
+			quote = 0;
+	}
+	if (!quote)
+		return format("%s", raw);
+	out = calloc(n - 1, 1);
+	if (!out)
+		die("out of memory");
+	for (p = (char *)raw + 1, q = out; p < raw + n - 1; p++) {
+		if (quote == '"' && *p == '\\' && p + 1 < raw + n - 1 &&
+		    strchr("\"\\$`", p[1]))
+			p++;
+		*q++ = *p;
+	}
+	*q = 0;
+	return out;
+}
+
+/*
+ * Which os-release to read: LSW_OS_RELEASE moves it, so a test can ask what
+ * bju would do on another machine.  When it is not set, /etc/os-release is the
+ * one, with /usr/lib/os-release as the fallback the format names.
+ */
+static char *os_release_path(void)
+{
+	const char *env = getenv("LSW_OS_RELEASE");
+
+	if (env && *env)
+		return format("%s", env);
+	if (!access("/etc/os-release", R_OK))
+		return format("%s", "/etc/os-release");
+	if (!access("/usr/lib/os-release", R_OK))
+		return format("%s", "/usr/lib/os-release");
+	return NULL;
+}
+
+/* A field of os-release: an empty value is as good as absent. */
+static void os_field(char **field, char *value)
+{
+	free(*field);
+	if (*value)
+		*field = value;
+	else {
+		free(value);
+		*field = NULL;
+	}
+}
+
+static void read_os_release(struct system *sys)
+{
+	char line_buf[256];
+	char *path = os_release_path(), *pretty = NULL, *name = NULL;
+	FILE *f;
+
+	sys->name = format("%s", "Linux");
+	if (!path)
+		return;
+	f = fopen(path, "re");
+	free(path);
 	if (!f)
-		return format("%s", "Linux");
-	while (fgets(line, sizeof(line), f)) {
+		return;
+	while (fgets(line_buf, sizeof(line_buf), f)) {
+		char *line = line_buf, *eq, *key, *raw, *value;
+
 		line[strcspn(line, "\r\n")] = 0;
-		if (!strncmp(line, "PRETTY_NAME=", 12)) {
-			free(name);
-			name = format("%s", line + 12);
-		} else if (!strncmp(line, "NAME=", 5)) {
-			free(pretty);
-			pretty = format("%s", line + 5);
+		while (*line == ' ' || *line == '\t')
+			line++;
+		if (!*line || *line == '#')
+			continue;
+		eq = strchr(line, '=');
+		if (!eq)
+			continue;
+		*eq = 0;
+		key = line;
+		raw = eq + 1;
+		while (*raw == ' ' || *raw == '\t')
+			raw++;
+		{
+			size_t len = strlen(raw);
+
+			while (len && (raw[len - 1] == ' ' || raw[len - 1] == '\t'))
+				raw[--len] = 0;
+		}
+		value = os_value(raw);
+		if (!strcmp(key, "PRETTY_NAME")) {
+			os_field(&pretty, value);
+		} else if (!strcmp(key, "NAME")) {
+			os_field(&name, value);
+		} else if (!strcmp(key, "ID")) {
+			os_field(&sys->id, value);
+		} else if (!strcmp(key, "ID_LIKE")) {
+			os_field(&sys->id_like, value);
+		} else if (!strcmp(key, "VERSION_ID")) {
+			os_field(&sys->version, value);
+		} else if (!strcmp(key, "VERSION_CODENAME")) {
+			os_field(&sys->codename, value);
+		} else {
+			free(value);
 		}
 	}
 	fclose(f);
-	if (!name)
-		return pretty ? pretty : format("%s", "Linux");
-	free(pretty);
-	if (*name == '"') {
-		size_t n = strlen(name);
-
-		if (n > 1 && name[n - 1] == '"') {
-			name[n - 1] = 0;
-			memmove(name, name + 1, n - 1);
-		}
+	if (pretty) {
+		free(name);
+		free(sys->name);
+		sys->name = pretty;
+	} else if (name) {
+		free(sys->name);
+		sys->name = name;
 	}
-	return name;
+}
+
+/*
+ * The release's Debian packages are built for Debian 12 (bookworm) and no
+ * other distribution: ID and VERSION_ID have to say so, and ID_LIKE never
+ * does.  A derivative is not Debian 12, and neither is another Debian release.
+ */
+static int is_debian12(const struct system *sys)
+{
+	if (!sys->id || strcasecmp(sys->id, "debian"))
+		return 0;
+	if (!sys->version || strcmp(sys->version, "12"))
+		return 0;
+	if (sys->codename && strcasecmp(sys->codename, "bookworm"))
+		return 0;
+	return 1;
+}
+
+static int is_ubuntu_noble(const struct system *sys)
+{
+	if (!sys->id || strcasecmp(sys->id, "ubuntu"))
+		return 0;
+	if (sys->version && !strcmp(sys->version, "24.04") &&
+	    (!sys->codename || !strcasecmp(sys->codename, "noble")))
+		return 1;
+	if (!sys->version && sys->codename && !strcasecmp(sys->codename, "noble"))
+		return 1;
+	return 0;
+}
+
+static char *system_label(const struct system *sys)
+{
+	const char *name = sys->name ? sys->name : "this machine";
+
+	if (sys->id && sys->version)
+		return format("%s (%s %s)", name, sys->id, sys->version);
+	if (sys->id)
+		return format("%s (%s)", name, sys->id);
+	return format("%s", name);
+}
+
+/*
+ * apt-get is not enough to choose the release's .deb files: they are built in
+ * a Debian 12 userland, and another distribution's libraries are not that.
+ * Say so before falling back to the portable bundle.
+ */
+static void distro_deb_refusal(const struct system *sys)
+{
+	char *label = system_label(sys);
+
+	if (is_ubuntu_noble(sys)) {
+		fprintf(stderr, "bju: Ubuntu 24.04 (noble) is not Debian 12;"
+				" the release's .deb files are built for Debian 12 only,"
+				" so they are not installed here\n");
+		fprintf(stderr, "  this release has no noble packages; the packaging workflow's"
+				" baijiu-deb-noble artifact holds them, and"
+				" bju install --from FILE installs one\n");
+	} else {
+		fprintf(stderr, "bju: %s is not Debian 12;"
+				" the release's .deb files are built for Debian 12 only,"
+				" so they are not installed here\n", label);
+		fprintf(stderr, "  a matching .deb can be installed with bju install --from FILE\n");
+	}
+	fprintf(stderr, "  falling back to the portable bundle, for this user and"
+			" without the kernel module\n");
+	free(label);
 }
 
 /*
@@ -3086,7 +3246,7 @@ static char *bundle_version(void)
 static void detect_system(struct system *sys)
 {
 	memset(sys, 0, sizeof(*sys));
-	sys->name = os_name();
+	read_os_release(sys);
 	sys->machine = machine_name();
 	sys->release = kernel_release();
 	sys->manager = system_manager();
@@ -3848,15 +4008,23 @@ static int install_command(int argc, char **argv)
 	else if (sys.manager && !strcmp(sys.manager, "pacman"))
 		kind = ART_PKG;
 	else if (sys.manager && !strcmp(sys.manager, "apt-get"))
-		kind = ART_DEB;
+		kind = is_debian12(&sys) ? ART_DEB : ART_BUNDLE;
 	else
 		kind = ART_BUNDLE;
 
 	printf("install:  %s\n", version ? format("baijiu %s", version) :
 	       from ? "the file you gave" : "not a release");
-	printf("system:   %s (%s), %s\n", sys.name,
+	printf("system:   %s (%s), %s", sys.name,
 	       sys.manager ? sys.manager : "no package manager",
 	       sys.machine ? sys.machine : "unknown machine");
+	if (sys.id) {
+		printf(", %s", sys.id);
+		if (sys.version)
+			printf(" %s", sys.version);
+		if (sys.codename)
+			printf(" (%s)", sys.codename);
+	}
+	printf("\n");
 	printf("kernel:   %s, %s\n", sys.release ? sys.release : "unknown",
 	       sys.headers ? "headers present" : "no headers");
 	printf("secure boot: %s\n", sys.secureboot == 1 ? "on" :
@@ -3896,6 +4064,17 @@ static int install_command(int argc, char **argv)
 		fprintf(stderr, "bju: %s is an Arch package, and this machine installs packages"
 				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
 		return NOT_FOUND;
+	}
+	if (from && kind == ART_DEB && sys.manager && !strcmp(sys.manager, "apt-get") &&
+	    !is_debian12(&sys)) {
+		char *label = system_label(&sys);
+
+		fprintf(stderr, "bju: note: %s is not Debian 12; %s is installed because"
+				" --from named it\n", label, name_of(from));
+		free(label);
+	} else if (!from && kind == ART_BUNDLE && sys.manager &&
+		   !strcmp(sys.manager, "apt-get")) {
+		distro_deb_refusal(&sys);
 	}
 	if (!version) {
 		if (from)

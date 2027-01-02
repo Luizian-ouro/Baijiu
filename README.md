@@ -195,12 +195,29 @@ bju install --check      # what it found, and what it would run
 bju install              # and then does it
 ```
 
-It reads the distribution and its package manager, the architecture, whether the headers of the
-running kernel are there, and whether Secure Boot is on. On Arch and its derivatives it installs
-the release's `baijiu` and `baijiu-dkms` packages with `pacman -U`; on systems with `apt-get`, the
-release's two Debian 12 `.deb` files with `apt-get install`; anywhere else, the portable bundle,
-for one user and without the kernel module. Without the headers of the running kernel it installs
-the userspace and says which headers package would give it the module.
+It reads the distribution from `/etc/os-release` (`ID`, `VERSION_ID`, `VERSION_CODENAME`) and its
+package manager, the architecture, whether the headers of the running kernel are there, and
+whether Secure Boot is on. On Arch and its derivatives (anything with `pacman`) it installs the
+release's `baijiu` and `baijiu-dkms` packages with `pacman -U`. Only on Debian 12 (`ID=debian`,
+`VERSION_ID=12`, with `VERSION_CODENAME` either absent or `bookworm`) does it install the
+release's two Debian 12 `.deb` files with `apt-get install`; `ID_LIKE` is not enough, a
+conflicting codename is not Debian 12, and another Debian release is not Debian 12. An empty
+field counts as absent.
+
+On Ubuntu 24.04 (noble: `ID=ubuntu`, `VERSION_ID=24.04`, with `VERSION_CODENAME` either absent
+or `noble`) it refuses the bookworm `.deb` files, says why, and falls back to the portable
+bundle, for one user and without the kernel module; it names the `baijiu-deb-noble` artifact
+that the packaging workflow builds and `bju install --from FILE` can install. Every other
+apt-based distribution (Ubuntu 22.04, Debian 11 or 13, a derivative that claims Debian through
+`ID_LIKE`, a machine with missing or empty `ID`/`VERSION_ID` or no os-release at all, Linux
+Mint, an unknown `ID`) also falls back to the portable bundle with a message instead of being
+given Debian 12 packages, and takes a matching `.deb` only with `--from FILE`. Anywhere without
+`pacman` or Debian 12's `apt-get` (dnf, rpm, no package manager at all) uses the same portable
+bundle. A `.deb` given with `--from` on a non-Debian 12 machine is installed as named, with a
+note that the automatic choice would not have used it; that note is for that run only, and a
+later plain `bju install` still falls back to the portable bundle. Without the headers of the
+running kernel a package install installs the userspace and says which headers package would
+give it the module.
 
 The files come from the GitHub release of this command's version, and each is held to its digest
 in the release's `SHA256SUMS` before anything runs. `--from FILE` installs a file you have instead:
@@ -211,12 +228,13 @@ error. A command that changes the system is printed in full before `sudo` runs i
 package manager asks its own confirmation.
 
 `--check` changes and downloads nothing; with `--from FILE` it holds the file to the sums beside
-it, as the real run would. Its exit status says what it found: 0 an install is possible, 4 already
-installed, 5 a newer version is installed, 6 no headers for this kernel, 7 Secure Boot keeps the
-module out, 8 the module did not load, 1 a usage error, 2 the file is not there or a release this
-machine cannot use, 3 the environment (no `curl` or `wget`, a digest that does not match, or a
-package manager that failed), and 126 the command cannot go on (out of memory, or neither
-`XDG_CACHE_HOME` nor `HOME` is set).
+it, as the real run would. Its exit status says what it found: 0 an install is possible (including
+the documented portable-bundle fallback on Ubuntu 24.04 and other non-Debian-12 apt systems), 4
+already installed, 5 a newer version is installed, 6 no headers for this kernel, 7 Secure Boot
+keeps the module out, 8 the module did not load, 1 a usage error, 2 the file is not there or a
+release this machine cannot use, 3 the environment (no `curl` or `wget`, a digest that does not
+match, or a package manager that failed), and 126 the command cannot go on (out of memory, or
+neither `XDG_CACHE_HOME` nor `HOME` is set).
 
 ### Secure Boot
 
@@ -358,6 +376,7 @@ These variables turn things off when looking for the cause of a problem:
 | `LSW_SESSION=0` | do not join the session of the prefix |
 | `LSW_NVAPI=0` | hide NVIDIA's interface for DLSS and Reflex; `LSW_NVAPI=1` shows it without such a card, too |
 | `WINEDEBUG=...`, `DXVK_LOG_LEVEL=...`, `VKD3D_DEBUG=...` | as in Wine, DXVK and vkd3d-proton |
+| `LSW_OS_RELEASE=/path/to/os-release` | `bju install` reads this file instead of `/etc/os-release`; for tests that fake a distribution |
 
 `LSW_DEVICE` moves the device node that `bju status`, `bju version` and `bju doctor` open; it is
 `/dev/lsw` unless set. The test suites point it at a node that is not there, so their result does
@@ -368,7 +387,9 @@ not depend on whether the module is loaded on the machine. `LSW_EFI`, `LSW_MODUL
 `/sys/module/module/parameters` (or `/proc/cmdline` when sysfs is not there), and the certificate
 that DKMS signs with (`/var/lib/dkms/mok.pub`, or `/var/lib/shim-signed/mok/MOK.der` for Ubuntu's
 shim-signed key). `LSW_MOK_ROOT` moves those two default certificate paths under another root,
-while `LSW_MOK_CERT` names the certificate outright.
+while `LSW_MOK_CERT` names the certificate outright. When `LSW_OS_RELEASE` is unset, `bju install`
+reads `/etc/os-release` and falls back to `/usr/lib/os-release`; with neither file it calls the
+system `Linux` and treats the distribution as unknown.
 
 ### Parts of Windows that are not included
 
