@@ -58,7 +58,7 @@ so a broken tree cannot replace the working one. Package-manager installs (`bju 
 apt or pacman, or a portable bundle) are outside this path and have no automatic rollback in
 `bju`.
 
-## Running `.exe` and `.dll` files (`kernel/lsw_binfmt.c`)
+## Running `.exe`, `.dll`, script, installer and link files (`kernel/lsw_binfmt.c`)
 
 The module registers a binary format. When `execve()` meets a file that starts
 with `MZ`, it reads the PE headers. For i386 and x86-64 programs and DLLs it
@@ -70,6 +70,13 @@ do.
 `bju` (`tools/lsw.c`) selects the prefix, sets up the environment and replaces
 itself with Wine's loader, so no process stays in between and signals and exit
 codes work. DLLs run through `rundll32` of the right bitness: `./x.dll Entry args`.
+When a file is not a PE image, `bju` still hands it to Wine if its extension, in
+any case, is `.bat`, `.cmd`, `.vbs`, `.vbe`, `.js`, `.jse`, `.wsf`, `.msi` or
+`.lnk`, with the remaining arguments; Wine opens it with the program for its
+type. App packages (`.msix`, `.msixbundle`, `.appx`, `.appxbundle`,
+`.appinstaller`) are started through `start /wait /unix` without extra
+arguments. Any other file is an error (`bju: ... is not a Windows program`, exit
+126).
 
 32-bit programs run in 64-bit processes through Wine's WoW64 layer. No 32-bit
 Linux libraries are needed.

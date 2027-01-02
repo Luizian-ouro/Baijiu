@@ -358,6 +358,10 @@ Run programs directly, or with `bju` (`lsw` is a link to it, and works the same)
 
 ```
 bju program.exe arguments     the same as ./program.exe arguments
+bju script.cmd arguments      a script (.bat .vbs .vbe .js .jse .wsf),
+                              an installer (.msi) or a link (.lnk)
+bju package.msix              an app package, through its installer
+                              (.msixbundle .appx .appxbundle .appinstaller)
 bju cmd                       a program that comes with Windows
 bju wine winecfg              Wine's own tools: winecfg, regedit, msiexec, wineboot ...
 bju service list              the services of the prefix, and their state
@@ -721,7 +725,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 
 | | |
 |---|---|
-| `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides |
+| `tests/launcher.sh` | what the launcher hands to Wine: the prefix, `PATH`, `LSWENV`, the overrides, and scripts, installers, links and app packages with their arguments, environment, exit status and errors |
 | `tests/cli.sh` | every command, the exit codes, the configuration, `doctor` (the signing check with EFI variables, a module tree, lockdown, `sig_enforce` and a `mokutil` of its own; the 14-check list; the `watchdog` check with a fake `/proc` for idle, spinning, stuck, stopped, low-CPU, reused and malformed processes and for bad `LSW_WATCHDOG_SAMPLE_MS` values), the session, `service`, `trace` (log tail bounds, NUL/UTF-8 sanitization and the 8 KiB boundary, sampled CPU/stuck/stopped/reused states from a fake `/proc`), `usb`, `install` (with fake package managers), `update` smoke, refresh and rollback (fake Wine and `wineboot`: success, failure, timeout, kill, bad and extra output, missing `bin/wine`, failed `wineboot` rolling back switches, source builds and replaced same-version trees, warnings kept, the non-root gate, old versions kept when a prefix `dosdevices` link, `WINEPREFIX`, `LSW_PREFIX`, legacy prefix, a process or a mapped file refers to them, including roots with spaces, newlines and argument-list quoting, and removed when the updater itself runs from the old tree) |
 | `tests/session.sh` | the session's socket: clients, `EXEC`, `STOP`, the idle end, tasks that keep it up, signals, and the session log (harness output capture, markers, daemon pid in the start marker, rotation, truncation edge cases, bounding during a synchronous `EXEC` wait, failed rewrite/failed truncation rollback with an `LD_PRELOAD` shim when a C compiler is available, unsafe paths including the /tmp fallback, concurrent starts and service restarts) |
 | `tests/path.sh` | `bju mounts` and `bju path`, both directions and round trips |
