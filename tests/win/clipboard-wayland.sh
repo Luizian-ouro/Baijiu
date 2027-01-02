@@ -5,6 +5,8 @@
 # compositor (with wlr-data-control) in a private XDG_RUNTIME_DIR, uses
 # wl-clipboard, and gives Wine a private prefix with WAYLAND_DISPLAY set and
 # DISPLAY unset.  It needs sway, wl-copy and wl-paste, and exits 2 without them.
+# Wine must have been built with its Wayland driver (winewayland.drv); without
+# it the test fails rather than skipping.
 #
 # Text and PNG are tested.  winewayland.drv has no HTML Format or
 # text/uri-list/CF_HDROP mapping, so those are tested through X11 only in
@@ -28,6 +30,12 @@ serve_log=
 for tool in sway wl-copy wl-paste; do
 	command -v "$tool" >/dev/null || { echo "no $tool" >&2; exit 2; }
 done
+wine_root=${LSW_ROOT:-/opt/lsw/current}
+if [ ! -f "$wine_root/lib/wine/x86_64-unix/winewayland.so" ]; then
+	echo "FAIL $wine_root was built without Wine's Wayland driver;" \
+		"install libxkbregistry-dev, libxkbcommon-dev and libwayland-dev and rebuild" >&2
+	exit 1
+fi
 
 tmp=$(mktemp -d /tmp/lsw-clipboard-wayland.XXXXXX) || exit 2
 runtime=$tmp/run
@@ -237,5 +245,8 @@ if start_serve serve-png "$tmp/image.png"; then
 fi
 
 echo "clipboard Wayland ($arch-bit): $fail failures"
-[ "$fail" -le 125 ] && exit "$fail"
-exit 125
+# 124 and 125 are run.sh's timeout and dead-guest statuses, and 256 failures
+# would wrap around to success: keep the failing status in 1..123.
+[ "$fail" -eq 0 ] && exit 0
+[ "$fail" -lt 124 ] && exit "$fail"
+exit 123

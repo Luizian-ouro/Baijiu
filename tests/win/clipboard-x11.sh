@@ -305,5 +305,8 @@ else
 fi
 
 echo "clipboard X11 ($arch-bit): $fail failures"
-[ "$fail" -le 125 ] && exit "$fail"
-exit 125
+# 124 and 125 are run.sh's timeout and dead-guest statuses, and 256 failures
+# would wrap around to success: keep the failing status in 1..123.
+[ "$fail" -eq 0 ] && exit 0
+[ "$fail" -lt 124 ] && exit "$fail"
+exit 123

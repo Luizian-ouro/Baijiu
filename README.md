@@ -119,10 +119,14 @@ sudo apt install build-essential dkms linux-headers-$(uname -r) flex bison autoc
   gcc-mingw-w64 g++-mingw-w64 meson ninja-build glslang-tools git curl python3 \
   libx11-dev libxext-dev libxrandr-dev libxi-dev libxcursor-dev libxfixes-dev \
   libxinerama-dev libxcomposite-dev libxdamage-dev libxxf86vm-dev libwayland-dev libxkbcommon-dev \
+  libxkbregistry-dev \
   libvulkan-dev libgl-dev libegl-dev libfreetype-dev libfontconfig-dev libpulse-dev \
   libasound2-dev libgnutls28-dev libdbus-1-dev libudev-dev libusb-1.0-0-dev libsdl2-dev \
   libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev libcups2-dev libunwind-dev
 ```
+
+`libxkbregistry-dev` is what lets Wine build its Wayland driver (`winewayland.drv`);
+without it the Wayland clipboard test fails.
 
 ## Installing
 
@@ -708,7 +712,10 @@ and get players banned. Only their makers can change this.
 
 `make check` runs the module's and the Windows tests in a virtual machine, so that a
 bug cannot take the host down. `tests/wine/run.sh` runs Wine's conformance tests with
-LSW and with the stock ntsync driver and compares the results.
+LSW and with the stock ntsync driver and compares the results. The emulator has 4 GiB
+unless `QEMU_MEM` says otherwise (`make check QEMU_MEM=8G`); the Wayland clipboard
+test's private prefix needs more than 4 GiB next to the main prefix, and CI gives it
+8 GiB.
 
 The tests of what the fork adds need neither root nor Wine, except where they say so:
 

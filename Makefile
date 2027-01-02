@@ -8,6 +8,10 @@ export KVER
 # the Windows suite in QEMU: WIN_TESTS limits the names, WIN_TIMEOUT the window
 WIN_TESTS ?=
 WIN_TIMEOUT ?= 1800
+# emulator RAM; 4 GiB is enough for the kernel tests, while the Windows suite
+# makes a private prefix (~1.3 GiB) next to the main one for the Wayland
+# clipboard test, so CI raises this with QEMU_MEM=8G
+QEMU_MEM ?= 4G
 
 all: module tools wine d3d kmdf
 
@@ -41,9 +45,9 @@ check: module tools test-programs
 	tests/path.sh
 	tests/winimage.sh
 	tests/winsetup.sh
-	tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
+	tests/qemu/run.sh -k $(KVER) -m $(QEMU_MEM) -- tests/kernel/run.sh
 	QEMU_ARGS="-machine q35 -device intel-iommu" \
-		tests/qemu/run.sh -k $(KVER) -- tests/kernel/run.sh
-	tests/qemu/run.sh -k $(KVER) -t $(WIN_TIMEOUT) -- tests/win/run.sh $(WIN_TESTS)
+		tests/qemu/run.sh -k $(KVER) -m $(QEMU_MEM) -- tests/kernel/run.sh
+	tests/qemu/run.sh -k $(KVER) -m $(QEMU_MEM) -t $(WIN_TIMEOUT) -- tests/win/run.sh $(WIN_TESTS)
 
 .PHONY: all fetch module tools wine d3d kmdf install uninstall test-programs check

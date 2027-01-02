@@ -493,6 +493,29 @@ for p in $(field Build-Depends | tr ',' '\n' | package_of | grep -v '^$'); do
 	esac
 done
 
+# Wine's Wayland driver (winewayland.drv) is left out by configure if any of
+# wayland-client, wayland-scanner, xkbcommon or xkbregistry is missing, and
+# the emulator's clipboard Wayland test fails without it.  Keep the packages
+# in every list that builds Wine, including the jobs that build Wine themselves
+# and the Arch package (whose libxkbcommon carries libxkbregistry).
+for p in libwayland-dev libxkbcommon-dev libxkbregistry-dev; do
+	check "debian/control lists $p for the Wayland driver" field_has Build-Depends "" "$p"
+done
+for wf in ci.yml packaging-debian.yml release.yml; do
+	for p in libwayland-dev libxkbcommon-dev libxkbregistry-dev; do
+		check "$wf installs $p" grep -qF -- "$p" "$top/.github/workflows/$wf"
+	done
+done
+for field in makedepends depends; do
+	for p in libxkbcommon wayland; do
+		check "the Arch PKGBUILD has $p in $field" awk -v field="$field" -v pkg="$p" '
+			$0 ~ "^[ \t]*" field "=\\($" { on = 1; next }
+			on && /^[ \t]*\)/ { exit }
+			on { for (i = 1; i <= NF; i++) if ($i == pkg) found = 1 }
+			END { exit !found }' "$top/packaging/arch/PKGBUILD"
+	done
+done
+
 # The release is what runs all of this, so it has to call the workflow for both
 # flavours and download each artifact by its own name, into a directory:
 # `baijiu-debs' is not either artifact this builds.
