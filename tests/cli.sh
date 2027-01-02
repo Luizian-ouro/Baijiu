@@ -2554,14 +2554,21 @@ update_reset() {
 	: > "$upd_envlog"
 }
 
-update_tree() {	# version kind
-	local dir=$upd_root/$1 kind=${2:-good}
+update_tree() {	# version kind wineboot-kind
+	local dir=$upd_root/$1 kind=${2:-good} boot=${3:-good}
 
 	mkdir -p "$dir/bin" "$dir/share/lsw"
 	printf '%s\n' "$1" > "$dir/VERSION"
 	cat > "$dir/bin/wineboot" <<EOF
 #!/bin/sh
-echo "wineboot \$*" >> "$upd_log"
+echo "wineboot \$* in \$WINEPREFIX" >> "$upd_log"
+case $boot in
+fail) echo "wineboot failed" >&2; exit 1 ;;
+warn) echo "wine: warning: failed to update prefix" >&2; exit 0 ;;
+hang) echo \$\$ > "\$WINEPREFIX/boot-hang.pid"; exec sleep 1000 ;;
+term) kill -TERM \$\$ ;;
+sabotage) rm -f "\$LSW_TEST_CURRENT"; mkdir -p "\$LSW_TEST_CURRENT"; exit 1 ;;
+esac
 exit 0
 EOF
 	printf '#!/bin/sh\nexit 0\n' > "$dir/bin/lsw"
@@ -2582,6 +2589,7 @@ if [ "\$1" = --version ]; then
 	case "\$kind" in
 	good) echo "wine-11.0" ;;
 	bad-output) echo "not-wine" ;;
+	extra-output) printf 'wine-11.0\nextra\n' ;;
 	fail) echo "wine failed" >&2; exit 1 ;;
 	hang) echo \$\$ > "$upd/hang.pid"; exec sleep 1000 ;;
 	esac
@@ -2598,6 +2606,7 @@ update_run() {	# lsw_root args...
 	timeout 15 env LSW_ROOT="$lsw_root/current" HOME="$upd/home" \
 		XDG_DATA_HOME="$upd/data" XDG_CONFIG_HOME="$upd/config" \
 		XDG_RUNTIME_DIR="$upd/run" LSW_TEST_LOG="$upd_log" \
+		LSW_TEST_CURRENT="$lsw_root/current" \
 		LSW_DEVICE="$upd/dev/lsw" LSW_TOOL_TIMEOUT="${UPDATE_TOOL_TIMEOUT:-10}" \
 		PATH="/usr/local/bin:/usr/bin:/bin" \
 		"$lsw" update "$@"
@@ -2619,11 +2628,77 @@ update_status() {	# name status pattern command...
 	fi
 }
 
+update_fake_source() {	# version
+	local dir=$upd/src
+
+	rm -rf "$dir"
+	mkdir -p "$dir/scripts"
+	printf '%s\n' "$1" > "$dir/VERSION"
+	: > "$dir/scripts/versions.sh"
+	printf 'all:\n\t@true\n' > "$dir/Makefile"
+	cat > "$dir/scripts/install-user.sh" <<'EOF'
+#!/bin/sh
+set -e
+version=$(cat "$(dirname "$0")/../VERSION")
+root=$LSW_ROOT/$version
+mkdir -p "$root/bin"
+case ${FAKE_SMOKE:-good} in
+extra) printf '#!/bin/sh\necho wine-11.0\necho extra\n' > "$root/bin/wine" ;;
+fail) printf '#!/bin/sh\nexit 1\n' > "$root/bin/wine" ;;
+*) printf '#!/bin/sh\necho wine-11.0\n' > "$root/bin/wine" ;;
+esac
+cat > "$root/bin/wineboot" <<BOOT
+#!/bin/sh
+echo "wineboot \$* in \$WINEPREFIX" >> "\${LSW_TEST_LOG:-/dev/null}"
+case \${FAKE_WINEBOOT:-good} in
+fail) echo "wineboot failed" >&2; exit 1 ;;
+warn) echo "wine: warning: failed to update prefix" >&2; exit 0 ;;
+hang) echo \$\$ > "\$WINEPREFIX/boot-hang.pid"; exec sleep 1000 ;;
+term) kill -TERM \$\$ ;;
+sabotage) rm -f "\$LSW_TEST_CURRENT"; mkdir -p "\$LSW_TEST_CURRENT"; exit 1 ;;
+esac
+exit 0
+BOOT
+printf '#!/bin/sh\nexit 0\n' > "$root/bin/lsw"
+chmod 755 "$root/bin/wine" "$root/bin/wineboot" "$root/bin/lsw"
+EOF
+	printf '#!/bin/sh\nexit 0\n' > "$dir/scripts/install-module.sh"
+	chmod 755 "$dir/scripts/install-user.sh" "$dir/scripts/install-module.sh"
+}
+
+build_update_run() {
+	local bin=${UPDATE_BIN:-$lsw}
+
+	timeout 15 env FAKE_SMOKE="${FAKE_SMOKE:-good}" \
+		FAKE_WINEBOOT="${FAKE_WINEBOOT:-good}" \
+		LSW_PREFIX="${UPDATE_PREFIX:-}" \
+		WINEPREFIX="${UPDATE_WINEPREFIX:-}" \
+		LSW_TEST_UNPRIVILEGED_UPDATE="${UPDATE_UNPRIVILEGED-1}" \
+		LSW_SOURCE="$upd/src" LSW_ROOT="$upd_root/current" \
+		HOME="$upd/home" XDG_DATA_HOME="${UPDATE_XDG_DATA_HOME-$upd/data}" \
+		XDG_CONFIG_HOME="$upd/config" XDG_RUNTIME_DIR="$upd/run" \
+		LSW_TEST_LOG="$upd_log" LSW_TEST_CURRENT="$upd_root/current" \
+		LSW_DEVICE="$upd/dev/lsw" \
+		LSW_TOOL_TIMEOUT="${UPDATE_TOOL_TIMEOUT:-10}" \
+		PATH="/usr/local/bin:/usr/bin:/bin" \
+		"$bin" update "$@"
+}
+
+build_update_from() {	# dir args...
+	local dir=$1
+
+	shift
+	(cd "$dir" && build_update_run "$@")
+}
+
 update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
 update_tree 1.0.0 good
 update_tree 1.1.0 good
 ln -s 1.0.0 "$upd_root/current"
 check "switching to an installed version" update_run "$upd_root" --version 1.1.0
+check "the switch refreshed the prefixes" grep -qF \
+	"wineboot -u in $upd/data/lsw/prefixes/work" "$upd_log"
 check "current moved" test "$(readlink "$upd_root/current")" = 1.1.0
 check "the new version was smoked before the switch" grep -q '^current=1\.0\.0$' "$upd_envlog"
 check "the smoke test ran the new wine" grep -q '^wine 1\.1\.0 --version$' "$upd_log"
@@ -2686,6 +2761,442 @@ update_status "a version without bin/wine is not activated" 3 \
 check "current still points at the old version without bin/wine" test "$(readlink "$upd_root/current")" = 1.0.0
 check "the old version tree is kept without bin/wine" test -f "$upd_root/1.0.0/bin/wine"
 check "the target tree is kept without bin/wine" test -f "$upd_root/1.1.0/bin/lsw"
+
+update_reset
+update_tree 1.0.0 good
+update_tree 1.1.0 extra-output
+ln -s 1.0.0 "$upd_root/current"
+update_status "extra smoke output names the extra line" 3 \
+	"1\\.1\\.0 failed its smoke test: .*printed 'wine-11\\.0' and also 'extra' instead of wine-<version>; 1\\.0\\.0 is still the one in use" \
+	update_run "$upd_root" --version 1.1.0
+check "current is unchanged after extra smoke output" test "$(readlink "$upd_root/current")" = 1.0.0
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+update_tree 1.1.0 good fail
+ln -s 1.0.0 "$upd_root/current"
+update_status "a failed wineboot rolls a switch back" 3 \
+	'the prefix refresh failed; 1\.0\.0 is still the one in use' \
+	update_run "$upd_root" --version 1.1.0
+check "the failed wineboot in a switch is named" grep -qE \
+	'wineboot -u failed in .*prefixes/work \(status 1\)' "$upd_out"
+check "the switch kept the old current after wineboot failure" test \
+	"$(readlink "$upd_root/current")" = 1.0.0
+check "both installed trees stay after wineboot failure" test \
+	-f "$upd_root/1.1.0/bin/wine"
+check "wineboot ran in the prefix before rolling back" grep -qF \
+	"wineboot -u in $upd/data/lsw/prefixes/work" "$upd_log"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+update_tree 1.1.0 good warn
+ln -s 1.0.0 "$upd_root/current"
+check "a wineboot warning does not roll a switch back" \
+	update_run "$upd_root" --version 1.1.0
+check "current moved despite a wineboot warning" test \
+	"$(readlink "$upd_root/current")" = 1.1.0
+check "the warning still ran wineboot in the prefix" grep -qF \
+	"wineboot -u in $upd/data/lsw/prefixes/work" "$upd_log"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+update_status "a source update succeeds" 0 '2\.0\.0 is in use now' build_update_run
+check "the source update moved current" test "$(readlink "$upd_root/current")" = 2.0.0
+check "the source update installed the new tree" test -x "$upd_root/2.0.0/bin/wine"
+check "the source update refreshed the prefix" grep -qF \
+	"wineboot -u in $upd/data/lsw/prefixes/work" "$upd_log"
+check "the source update removed the unused old tree" test ! -e "$upd_root/1.0.0"
+check "no staging is left after a source update" sh -c \
+	'! find "$1" -maxdepth 1 -name ".staging-*" | grep .' sh "$upd_root"
+check "no previous tree is left after a source update" sh -c \
+	'! find "$1" -maxdepth 1 -name ".previous-*" | grep .' sh "$upd_root"
+
+update_fake_source 2.0.1
+FAKE_WINEBOOT=warn update_status "a wineboot warning does not roll a source update back" 0 \
+	'2\.0\.1 is in use now' build_update_run
+check "the warned source update moved current" test "$(readlink "$upd_root/current")" = 2.0.1
+check "the warned source update removed the old tree" test ! -e "$upd_root/2.0.0"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+FAKE_WINEBOOT=fail update_status "a failed wineboot rolls a source update back" 3 \
+	'the prefix refresh failed; 1\.0\.0 is still the one in use' build_update_run
+check "the failed source-update wineboot is named" grep -qE \
+	'wineboot -u failed in .*prefixes/work \(status 1\)' "$upd_out"
+check "current is back after a source-update wineboot failure" test \
+	"$(readlink "$upd_root/current")" = 1.0.0
+check "the old tree is kept after a failed source update" test \
+	-f "$upd_root/1.0.0/bin/wine"
+check "the new tree is removed after a failed source update" test ! -e "$upd_root/2.0.0"
+check "no staging is left after a failed source update" sh -c \
+	'! find "$1" -maxdepth 1 -name ".staging-*" | grep .' sh "$upd_root"
+check "no previous tree is left after a failed source update" sh -c \
+	'! find "$1" -maxdepth 1 -name ".previous-*" | grep .' sh "$upd_root"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+echo old > "$upd_root/1.0.0/marker"
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 1.0.0
+FAKE_WINEBOOT=fail update_status "a failed wineboot restores a replaced tree" 3 \
+	'the prefix refresh failed; 1\.0\.0 is still the one in use' build_update_run
+check "the replaced tree kept its previous contents" grep -qx old \
+	"$upd_root/1.0.0/marker"
+check "no previous tree is left after a rollback" sh -c \
+	'! find "$1" -maxdepth 1 -name ".previous-*" | grep .' sh "$upd_root"
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+FAKE_SMOKE=extra update_status "extra smoke output from a source build names the line" 3 \
+	"2\\.0\\.0 failed its smoke test: .*printed 'wine-11\\.0' and also 'extra' instead of wine-<version>; 1\\.0\\.0 is still the one in use" \
+	build_update_run
+check "the failed source smoke left current alone" test \
+	"$(readlink "$upd_root/current")" = 1.0.0
+check "the failed source smoke installed nothing" test ! -e "$upd_root/2.0.0"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c" \
+	"$upd/data/lsw/prefixes/work/dosdevices"
+update_tree 1.0.0 good
+ln -s "../../../../../lsw/1.0.0" \
+	"$upd/data/lsw/prefixes/work/dosdevices/d:"
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+update_status "a version linked by a relative dosdevices symlink is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "current moved with a linked old version" test \
+	"$(readlink "$upd_root/current")" = 2.0.0
+check "the old tree is kept while a dosdevices link names it" test \
+	-d "$upd_root/1.0.0"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c" \
+	"$upd/data/lsw/prefixes/work/dosdevices" "$upd_root/1.0.0-other"
+update_tree 1.0.0 good
+ln -s "$upd_root/1.0.0-other" \
+	"$upd/data/lsw/prefixes/work/dosdevices/d:"
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+update_status "a link into a similarly named tree does not keep the old version" 0 \
+	'1\.0\.0 is gone' build_update_run
+check "the old tree is removed despite a similar name" test \
+	! -e "$upd_root/1.0.0"
+check "the other tree remains" test -d "$upd_root/1.0.0-other"
+
+update_reset
+ext=$upd/external-prefix
+mkdir -p "$ext/drive_c" "$ext/dosdevices"
+update_tree 1.0.0 good
+ln -s "$upd_root/1.0.0" "$ext/dosdevices/d:"
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+UPDATE_PREFIX=$ext update_status "a version linked by LSW_PREFIX is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the LSW_PREFIX-linked old tree is kept" test -d "$upd_root/1.0.0"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefix/drive_c" "$upd/data/lsw/prefix/dosdevices"
+update_tree 1.0.0 good
+ln -s "$upd_root/1.0.0" "$upd/data/lsw/prefix/dosdevices/d:"
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+update_status "a version linked by a legacy prefix is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the legacy-prefix-linked old tree is kept" test -d "$upd_root/1.0.0"
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+cp /bin/sleep "$upd_root/1.0.0/holder"
+bash -c 'exec -a holder "$1" 120' sh "$upd_root/1.0.0/holder" &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -e "/proc/$hold_pid/exe" ] && break
+	sleep 0.1
+done
+update_fake_source 2.0.0
+update_status "a version a process runs from is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the old tree of a running process is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+python3 -c 'import time; time.sleep(120)' "$upd_root/1.0.0/held" &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -e "/proc/$hold_pid/exe" ] && break
+	sleep 0.1
+done
+update_fake_source 2.0.0
+update_status "a version a process names in its arguments is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the old tree named by a process is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+python3 -c 'import time; time.sleep(120)' "[\"$upd_root/1.0.0\"]" &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -e "/proc/$hold_pid/exe" ] && break
+	sleep 0.1
+done
+update_fake_source 2.0.0
+update_status "a version in a bracketed quoted argument is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the old tree in a quoted bracketed argument is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+python3 -c 'import time; time.sleep(120)' "--dirs=/a,$upd_root/1.0.0" &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -e "/proc/$hold_pid/exe" ] && break
+	sleep 0.1
+done
+update_fake_source 2.0.0
+update_status "a version after a comma-separated argument is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the old tree after a comma-separated argument is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+python3 -c 'import time; time.sleep(120)' "--dirs=/a;$upd_root/1.0.0" &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -e "/proc/$hold_pid/exe" ] && break
+	sleep 0.1
+done
+update_fake_source 2.0.0
+update_status "a version after a semicolon-separated argument is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the old tree after a semicolon-separated argument is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+ext=$upd/winprefix
+mkdir -p "$ext/drive_c" "$ext/dosdevices"
+ln -s "$upd_root/1.0.0" "$ext/dosdevices/d:"
+update_fake_source 2.0.0
+UPDATE_WINEPREFIX=$ext update_status "a version linked by WINEPREFIX is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the WINEPREFIX-linked old tree is kept" test -d "$upd_root/1.0.0"
+
+update_reset
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+ext=$upd/relprefix
+mkdir -p "$ext/drive_c" "$ext/dosdevices"
+ln -s "$upd_root/1.0.0" "$ext/dosdevices/d:"
+update_fake_source 2.0.0
+UPDATE_PREFIX=relprefix update_status "a relative LSW_PREFIX keeps the linked version" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_from "$upd"
+check "the relative-LSW_PREFIX-linked old tree is kept" test -d "$upd_root/1.0.0"
+
+update_reset
+fallback=$upd/home/.local/share/lsw/prefixes/work
+mkdir -p "$fallback/drive_c" "$fallback/dosdevices"
+update_tree 1.0.0 good
+ln -s "$upd_root/1.0.0" "$fallback/dosdevices/d:"
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+UPDATE_XDG_DATA_HOME= update_status "an empty XDG_DATA_HOME falls back to HOME and keeps the version" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the fallback-home-linked old tree is kept" test -d "$upd_root/1.0.0"
+check "wineboot ran in the fallback prefix" grep -qF \
+	"wineboot -u in $fallback" "$upd_log"
+
+update_reset
+upd_root="$upd/root with spaces"
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+printf 'x' > "$upd_root/1.0.0/mapped file"
+LSW_TEST_MAP="$upd_root/1.0.0/mapped file" python3 -c \
+	'import mmap, os, time; f=open(os.environ["LSW_TEST_MAP"], "rb"); m=mmap.mmap(f.fileno(), 1, access=mmap.ACCESS_READ); time.sleep(120)' &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -s "/proc/$hold_pid/maps" ] && grep -q 'mapped' "/proc/$hold_pid/maps" && break
+	sleep 0.1
+done
+# newer kernels print the spaces, older ones escape them as \040; either way
+check "the held process maps the file in the spaced root" grep -qF \
+	'1.0.0/mapped' "/proc/$hold_pid/maps"
+update_fake_source 2.0.0
+update_status "a version with spaces mapped by a process is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the spaced old tree mapped by a process is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+
+update_reset
+upd_root="$upd/root with"$'\n'"newline"
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+printf 'x' > "$upd_root/1.0.0/mapped file"
+LSW_TEST_MAP="$upd_root/1.0.0/mapped file" python3 -c \
+	'import mmap, os, time; f=open(os.environ["LSW_TEST_MAP"], "rb"); m=mmap.mmap(f.fileno(), 1, access=mmap.ACCESS_READ); time.sleep(120)' &
+hold_pid=$!
+pids+=("$hold_pid")
+for i in 1 2 3 4 5 6 7 8 9 10; do
+	[ -s "/proc/$hold_pid/maps" ] && grep -qF '\012' "/proc/$hold_pid/maps" && break
+	sleep 0.1
+done
+check "the maps entry escapes the newline in the root" grep -qF '\012' "/proc/$hold_pid/maps"
+update_fake_source 2.0.0
+update_status "a version with a newline in its root mapped by a process is kept" 0 \
+	'1\.0\.0 stays: something still uses it' build_update_run
+check "the newline-rooted old tree mapped by a process is kept" test -d "$upd_root/1.0.0"
+kill "$hold_pid" 2>/dev/null
+wait "$hold_pid" 2>/dev/null
+upd_root=$upd/lsw
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+FAKE_WINEBOOT=hang UPDATE_TOOL_TIMEOUT=1 update_status \
+	"a hanging wineboot times out and rolls a source update back" 3 \
+	'the prefix refresh failed; 1\.0\.0 is still the one in use' build_update_run
+check "the hanging wineboot timeout is named" grep -qE \
+	'wineboot -u in .*prefixes/work did not finish within 1 s' "$upd_out"
+check "current is back after a hanging wineboot" test \
+	"$(readlink "$upd_root/current")" = 1.0.0
+check "the new tree is removed after a hanging wineboot" test ! -e "$upd_root/2.0.0"
+check "the hanging wineboot was killed with its group" sh -c \
+	'test -s "$1" && ! kill -0 "$(cat "$1")" 2>/dev/null' sh \
+	"$upd/data/lsw/prefixes/work/boot-hang.pid"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+FAKE_WINEBOOT=term update_status \
+	"a SIGTERM-killed wineboot rolls a source update back" 3 \
+	'the prefix refresh failed; 1\.0\.0 is still the one in use' build_update_run
+check "the killed wineboot is named with its signal" grep -qE \
+	'wineboot -u in .*prefixes/work was killed by signal 15' "$upd_out"
+check "current is back after a killed wineboot" test \
+	"$(readlink "$upd_root/current")" = 1.0.0
+check "the new tree is removed after a killed wineboot" test ! -e "$upd_root/2.0.0"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+update_tree 1.1.0 good sabotage
+ln -s 1.0.0 "$upd_root/current"
+update_status "a failed rollback after a switch is reported and exits nonzero" 3 \
+	'the prefix refresh failed; rollback failed' update_run "$upd_root" --version 1.1.0
+check "a failed switch rollback does not claim the old version is in use" sh -c \
+	'! grep -q "1\.0\.0 is still the one in use" "$1"' sh "$upd_out"
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+FAKE_WINEBOOT=sabotage update_status \
+	"a failed rollback after a source update is reported and exits nonzero" 3 \
+	'the prefix refresh failed; rollback failed' build_update_run
+check "a failed source-update rollback does not claim the old version is in use" sh -c \
+	'! grep -q "1\.0\.0 is still the one in use" "$1"' sh "$upd_out"
+check "the old tree remains after a failed source-update rollback" test \
+	-d "$upd_root/1.0.0"
+
+update_reset
+update_tree 1.0.0 good
+update_tree 1.1.0 good
+ln -s 1.0.0 "$upd_root/current"
+if [ "$(id -u)" = 0 ]; then
+	echo "SKIP read-only prefix switch: running as root"
+else
+	# the smoke test can make its scratch directory, then the target's wine
+	# takes away write access before current is switched
+	cat > "$upd_root/1.1.0/bin/wine" <<EOF
+#!/bin/sh
+chmod a-w "$upd_root"
+echo wine-11.0
+EOF
+	chmod 755 "$upd_root/1.1.0/bin/wine"
+	update_status \
+		"a switch in a read-only prefix fails without claiming a rollback failed" 3 \
+		'cannot point .*current at 1\.1\.0: Permission denied' \
+		update_run "$upd_root" --version 1.1.0
+	chmod u+w "$upd_root"
+	check "the read-only switch left current at the old version" test \
+		"$(readlink "$upd_root/current")" = 1.0.0
+	check "the read-only switch did not claim a rollback failed" sh -c \
+		'! grep -q "rolling back" "$1"' sh "$upd_out"
+	check "the read-only switch did not claim the old version is in use" sh -c \
+		'! grep -q "1\.0\.0 is still the one in use" "$1"' sh "$upd_out"
+fi
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+ln -s 1.0.0 "$upd_root/current"
+update_fake_source 2.0.0
+if [ "$(id -u)" = 0 ]; then
+	echo "SKIP source update root gate: running as root"
+else
+	UPDATE_UNPRIVILEGED=0 update_status \
+		"a source update as a user without the test hook needs root" 3 \
+		"updating $upd_root needs root" build_update_run
+	check "the refused update built nothing" test ! -e "$upd_root/2.0.0"
+	check "the refused update left current alone" test \
+		"$(readlink "$upd_root/current")" = 1.0.0
+	check "the refused update left no staging" sh -c \
+		'! find "$1" -maxdepth 1 -name ".staging-*" | grep .' sh "$upd_root"
+fi
+
+update_reset
+mkdir -p "$upd/data/lsw/prefixes/work/drive_c"
+update_tree 1.0.0 good
+cp "$lsw" "$upd_root/1.0.0/bin/bju"
+ln -s 1.0.0 "$upd_root/current"
+ln -s "$upd_root/current/bin/bju" "$upd/usr-bin-bju"
+update_fake_source 2.0.0
+UPDATE_BIN="$upd/usr-bin-bju" update_status \
+	"an updater running from the old tree removes it" 0 \
+	'2\.0\.0 is in use now' build_update_run
+check "the updater moved current" test "$(readlink "$upd_root/current")" = 2.0.0
+check "the old tree of the running updater is removed" test ! -e "$upd_root/1.0.0"
+check "the old tree of the running updater is reported gone" grep -qF \
+	"$upd_root/1.0.0 is gone" "$upd_out"
 
 # ---- what was there before ------------------------------------------
 
