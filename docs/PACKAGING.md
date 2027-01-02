@@ -55,8 +55,8 @@ own resolved path, and Wine finds its libraries relative to the loader.
 ### Installing it for a user
 
 ```sh
-tar --zstd -xf baijiu-0.1.1-x86_64.tar.zst
-cd baijiu-0.1.1
+tar --zstd -xf baijiu-0.1.2-x86_64.tar.zst
+cd baijiu-0.1.2
 ./install.sh
 ```
 
@@ -362,7 +362,7 @@ NET_GROUP=lsw-net` does them.  The command is also in `README.md`, with what
 it allows.
 
 The source format is `3.0 (native)`, so the package version is `VERSION` and
-carries no Debian revision.  A revision for a distribution — `0.1.1-1`, or an
+carries no Debian revision.  A revision for a distribution — `0.1.2-1`, or an
 Ubuntu package from the same tree — needs a non-native format such as
 `3.0 (quilt)`, with an upstream tarball beside it, because a native package
 cannot express one.
@@ -373,17 +373,17 @@ do.
 
 ## Releases
 
-A release is a tag: `v` followed by the version in `VERSION`, so `v0.1.1` for
+A release is a tag: `v` followed by the version in `VERSION`, so `v0.1.2` for
 this tree.  Pushing it builds every artifact and publishes them as a GitHub
 release; `.github/workflows/release.yml` is what runs, and nothing is published
 by hand.
 
 | file in the release | what it is | built by |
 | --- | --- | --- |
-| `baijiu-0.1.1-x86_64.tar.zst` and its `.sha256` | the portable bundle | the `portable` job of `release.yml` |
-| `baijiu-0.1.1.tar.gz` and its `.sha256` | the source of that tag | the `source` job, from `scripts/source-tarball.sh` |
-| `baijiu-0.1.1-1-x86_64.pkg.tar.zst`, `baijiu-dkms-0.1.1-1-x86_64.pkg.tar.zst` | the Arch packages | `packaging-arch.yml`, called as a reusable workflow |
-| `baijiu_0.1.1_amd64.deb`, `baijiu-dkms_0.1.1_amd64.deb`, and the `.buildinfo` and `.changes` of the build | the Debian packages, built for Debian 12 in a bookworm container | `packaging-debian.yml`, called as a reusable workflow |
+| `baijiu-0.1.2-x86_64.tar.zst` and its `.sha256` | the portable bundle | the `portable` job of `release.yml` |
+| `baijiu-0.1.2.tar.gz` and its `.sha256` | the source of that tag | the `source` job, from `scripts/source-tarball.sh` |
+| `baijiu-0.1.2-1-x86_64.pkg.tar.zst`, `baijiu-dkms-0.1.2-1-x86_64.pkg.tar.zst` | the Arch packages | `packaging-arch.yml`, called as a reusable workflow |
+| `baijiu_0.1.2_amd64.deb`, `baijiu-dkms_0.1.2_amd64.deb`, and the `.buildinfo` and `.changes` of the build | the Debian packages, built for Debian 12 in a bookworm container | `packaging-debian.yml`, called as a reusable workflow |
 | `SHA256SUMS` | the digest of every other file above | the `release` job |
 
 The release job gathers all of them and goes no further unless each is there
@@ -427,7 +427,7 @@ scripts/package-portable.sh --stage <staging>/opt/lsw/current --out dist
 ```
 
 and tests the artifact itself rather than the tree it came from: unpack
-`baijiu-0.1.1-x86_64.tar.zst`, install it for a user under a temporary home
+`baijiu-0.1.2-x86_64.tar.zst`, install it for a user under a temporary home
 with its own `install.sh`, run `wine cmd /c exit` through the command it
 installed, uninstall it, and check that the version and the command are gone.
 A release whose bundle does not run is not a release.
@@ -459,8 +459,8 @@ The two artifacts that need no package manager come from scripts:
 
 ```sh
 scripts/package-portable.sh --stage /opt/lsw/current --out build/dist
-scripts/source-tarball.sh --out build/dist         # the tag v0.1.1, else HEAD
-scripts/source-tarball.sh --out build/dist v0.1.1  # a named revision
+scripts/source-tarball.sh --out build/dist         # the tag v0.1.2, else HEAD
+scripts/source-tarball.sh --out build/dist v0.1.2  # a named revision
 ```
 
 ## Licences
