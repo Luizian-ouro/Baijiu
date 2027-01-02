@@ -727,13 +727,14 @@ for case in fifo zero huge writable symlink; do
 done
 export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
 
-# ---- cross-uid scan roots and children are uncertain when unsafe -----
+# ---- cross-uid scan roots and owned children are uncertain when unsafe -----
 #
-# The boot cleanup reads state trees of other users.  A root or child that
-# is a symbolic link, has unsafe permissions or cannot be opened is not an
-# absent tree: it makes ownership uncertain, so the block stays.  The tests
-# move /run/lsw, /run/user and /tmp under LSW_NET_SCAN_ROOT with the test
-# user in place of root; a setcap helper ignores that variable.
+# The boot cleanup reads state trees of other users.  A root or a child of
+# the expected uid that is a symbolic link, has unsafe permissions or cannot
+# be opened is not an absent tree: it makes ownership uncertain, so the block
+# stays, while a child owned by another uid is skipped as a squatter.  The
+# tests move /run/lsw, /run/user and /tmp under LSW_NET_SCAN_ROOT with the
+# test user in place of root; a setcap helper ignores that variable.
 
 scan_setup() {
 	rm -rf "$tmp/scan" "$tmp/scan-runtime"
@@ -924,6 +925,85 @@ check_text "the record says how long it waited" 'did not finish within 1 s' \
 	"$tmp/state/if-lsw0"
 check "and the link is left alone" test -L "$tmp/slow-link.conf"
 export LSW_NET_RESOLV_CONF=$tmp/resolv.conf
+
+# ---- a helper that floods stdout, and one that answers slowly --------
+#
+# bju captures resolvectl through capture_tool_with_stderr, with the same
+# output cap and deadline as every other captured helper.  A flood is killed
+# with its process group at the cap, a slow stream still runs out of time,
+# and a large answer under the cap is kept.
+
+cat > "$tmp/flood-resolvectl" <<'EOF'
+#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! >> "$LSW_NET_TEST_LOG.flood.pids"
+exec yes flood
+EOF
+cat > "$tmp/loop-resolvectl" <<'EOF'
+#!/bin/sh
+sleep 30 </dev/null >/dev/null 2>&1 &
+echo $! >> "$LSW_NET_TEST_LOG.loop.pids"
+while :; do
+	printf 'resolving...\n'
+	sleep 0.05
+done
+EOF
+cat > "$tmp/big-resolvectl" <<'EOF'
+#!/bin/sh
+head -c 1048576 /dev/zero | tr '\000' x
+echo
+echo "Global: 192.0.2.53"
+EOF
+chmod 755 "$tmp/flood-resolvectl" "$tmp/loop-resolvectl" "$tmp/big-resolvectl"
+
+reset
+resolvectl_gone
+resolvconf_gone
+: > "$tmp/log.flood.pids"
+export LSW_NET_RESOLVECTL=$tmp/flood-resolvectl
+start=$(date +%s%N)
+out=$(timeout 5 bash -c 'ulimit -v 131072; exec env LSW_TOOL_TIMEOUT=3 "$1" net status' \
+	sh "$bju" 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+printf '%s\n' "$out" > "$tmp/flood.out"
+check "net status returns when resolvectl floods stdout" test "$rc" = 0
+check "and reports that resolvectl printed too much output" sh -c \
+	'grep -qF "resolvectl printed too much output" "$1"' sh "$tmp/flood.out"
+check "with a clear error that names the limit" sh -c \
+	'grep -qF "too much output (limit 4194304 bytes)" "$1"' sh "$tmp/flood.out"
+check "without running out of memory" sh -c \
+	'! grep -qiF "out of memory" "$1"' sh "$tmp/flood.out"
+check "and does not wait for the helper timeout" test "$elapsed_ms" -lt 2000
+check "the flooded resolvectl and its child are killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.flood.pids"
+
+: > "$tmp/log.loop.pids"
+export LSW_NET_RESOLVECTL=$tmp/loop-resolvectl
+start=$(date +%s%N)
+out=$(timeout 5 env LSW_TOOL_TIMEOUT=1 "$bju" net status 2>&1)
+rc=$?
+elapsed_ms=$(( ($(date +%s%N) - start) / 1000000 ))
+check "net status still times out a resolver that prints slowly" test "$rc" = 0
+check "and says resolvectl did not answer within 1 s" sh -c \
+	'printf "%s\n" "$1" | grep -qF "resolvectl did not answer within 1 s"' sh "$out"
+check "without waiting past the deadline" test "$elapsed_ms" -lt 3000
+check "the slowly printing resolvectl and its child are killed" sh -c '
+	for p in $(cat "$1"); do
+		kill -0 "$p" 2>/dev/null && exit 1
+	done
+	exit 0' sh "$tmp/log.loop.pids"
+
+export LSW_NET_RESOLVECTL=$tmp/big-resolvectl
+timeout 5 env LSW_TOOL_TIMEOUT=3 "$bju" net status > "$tmp/big-status" 2>&1
+rc=$?
+check "net status accepts a large resolver answer under the cap" test "$rc" = 0
+check_text "and keeps what it printed" 'Global: 192.0.2.53' "$tmp/big-status"
+check_no_text "and does not say it was too much output" 'too much output' "$tmp/big-status"
+rm -f "$tmp/big-status"
 
 # ---- one deadline for all the helpers of a change --------------------
 #

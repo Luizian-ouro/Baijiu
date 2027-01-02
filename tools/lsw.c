@@ -1102,9 +1102,10 @@ static int spawn_detached(char *const argv[])
 }
 
 #define CAPTURE_TIMEOUT 10
+#define CAPTURE_OUTPUT_MAX (1 << 22)
 
-/* Whether the last capture_tool() ran out of time, and the limit it used. */
-static int capture_timed_out, capture_timeout_used;
+/* Whether the last capture_tool() ran out of time or output, and the time limit. */
+static int capture_timed_out, capture_too_much, capture_timeout_used;
 
 static int capture_timeout(void)
 {
@@ -1141,24 +1142,37 @@ static void capture_append(char **text, size_t *size, const char *chunk, size_t 
 	*text = grown;
 }
 
-/* Read what the pipe holds without waiting. */
-static void capture_drain(int fd, char **text, size_t *size, int *eof)
+enum capture_stop {
+	CAPTURE_STOP_NONE,
+	CAPTURE_STOP_TIMEOUT,
+	CAPTURE_STOP_OUTPUT,
+};
+
+/* Read what the pipe holds without waiting, up to @deadline and CAPTURE_OUTPUT_MAX. */
+static int capture_drain(int fd, char **text, size_t *size, int *eof, long long deadline)
 {
 	char chunk[4096];
 	ssize_t n;
 
-	while (!*eof) {
+	for (;;) {
+		if (monotonic_ms() >= deadline)
+			return CAPTURE_STOP_TIMEOUT;
+		if (*eof)
+			return CAPTURE_STOP_NONE;
 		n = read(fd, chunk, sizeof(chunk));
-		if (n > 0)
+		if (n > 0) {
+			if ((size_t)n > CAPTURE_OUTPUT_MAX - *size)
+				return CAPTURE_STOP_OUTPUT;
 			capture_append(text, size, chunk, (size_t)n);
-		else if (!n)
+		} else if (!n) {
 			*eof = 1;
-		else if (errno == EINTR)
+		} else if (errno == EINTR) {
 			continue;
-		else if (errno == EAGAIN || errno == EWOULDBLOCK)
-			break;
-		else
+		} else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+			return CAPTURE_STOP_NONE;
+		} else {
 			*eof = 1;
+		}
 	}
 }
 
@@ -1178,11 +1192,12 @@ static char *capture_tool_streams(char *const argv[], int *status, int merge_std
 	char *text = NULL;
 	size_t size = 0;
 	int fds[2], child_status = -1, timeout = capture_timeout();
-	int exited = 0, eof = 0, timed_out = 0;
+	int exited = 0, eof = 0, timed_out = 0, too_much = 0;
 	long long deadline;
 	pid_t pid;
 
 	capture_timed_out = 0;
+	capture_too_much = 0;
 	capture_timeout_used = timeout;
 	if (status)
 		*status = -1;
@@ -1211,15 +1226,26 @@ static char *capture_tool_streams(char *const argv[], int *status, int merge_std
 	deadline = monotonic_ms() + (long long)timeout * 1000;
 	for (;;) {
 		long long now, left;
-		int slice;
+		int slice, stop;
 
-		capture_drain(fds[0], &text, &size, &eof);
+		stop = capture_drain(fds[0], &text, &size, &eof, deadline);
+		if (stop == CAPTURE_STOP_TIMEOUT) {
+			timed_out = 1;
+			break;
+		}
+		if (stop == CAPTURE_STOP_OUTPUT) {
+			too_much = 1;
+			break;
+		}
 		if (!exited) {
 			pid_t done = waitpid(pid, &child_status, WNOHANG);
 
 			if (done == pid) {
 				exited = 1;
-				capture_drain(fds[0], &text, &size, &eof);
+				/* reap what the pipe holds before the deadline ends the read */
+				stop = capture_drain(fds[0], &text, &size, &eof, LLONG_MAX);
+				if (stop == CAPTURE_STOP_OUTPUT)
+					too_much = 1;
 				break;
 			}
 			if (done == -1 && errno == EINTR)
@@ -1231,11 +1257,9 @@ static char *capture_tool_streams(char *const argv[], int *status, int merge_std
 			}
 		}
 		now = monotonic_ms();
-		if (now >= deadline) {
-			timed_out = 1;
-			break;
-		}
 		left = deadline - now;
+		if (left < 0)
+			left = 0;
 		slice = left > 50 ? 50 : (int)left;
 		if (!eof) {
 			struct pollfd pfd = { .fd = fds[0], .events = POLLIN };
@@ -1247,20 +1271,29 @@ static char *capture_tool_streams(char *const argv[], int *status, int merge_std
 			nanosleep(&tick, NULL);
 		}
 	}
-	if (timed_out) {
-		capture_timed_out = 1;
+	if (timed_out || too_much) {
+		if (timed_out)
+			capture_timed_out = 1;
+		else
+			capture_too_much = 1;
 		kill(-pid, SIGKILL);
-		kill(pid, SIGKILL);
-		while (waitpid(pid, &child_status, 0) == -1 && errno == EINTR);
+		if (!exited) {
+			kill(pid, SIGKILL);
+			while (waitpid(pid, &child_status, 0) == -1 && errno == EINTR);
+		}
 	}
 	close(fds[0]);
-	if (timed_out) {
+	if (timed_out || too_much) {
 		free(text);
 		text = NULL;
 		size = 0;
 	}
+	if (too_much)
+		fprintf(stderr, "bju: %s printed too much output (limit %d bytes); killed\n",
+		        argv[0], CAPTURE_OUTPUT_MAX);
 	if (status)
-		*status = exited && WIFEXITED(child_status) ? WEXITSTATUS(child_status) : -1;
+		*status = !timed_out && !too_much && exited && WIFEXITED(child_status)
+		          ? WEXITSTATUS(child_status) : -1;
 	if (!text)
 		text = calloc(1, 1);
 	if (!text)
@@ -2583,7 +2616,7 @@ static void net_dns(void)
 	char *out;
 	char *save = NULL, *line;
 	int status = -1, found = 0, block = 0;
-	int resolvectl_timed_out = 0, resolvectl_timeout = 0;
+	int resolvectl_timed_out = 0, resolvectl_timeout = 0, resolvectl_too_much = 0;
 	const char *resolver_state;
 
 	net_state_scan(&state);
@@ -2593,6 +2626,7 @@ static void net_dns(void)
 		                               &status);
 		resolvectl_timed_out = capture_timed_out;
 		resolvectl_timeout = capture_timeout_used;
+		resolvectl_too_much = capture_too_much;
 	} else {
 		out = calloc(1, 1);
 	}
@@ -2610,9 +2644,12 @@ static void net_dns(void)
 	}
 	if (resolvectl_timed_out)
 		printf("  (resolvectl did not answer within %d s)\n", resolvectl_timeout);
+	else if (resolvectl_too_much)
+		printf("  (resolvectl printed too much output)\n");
 	else if (!found)
 		printf("  (none)\n");
-	resolver_state = resolvectl_timed_out ? "did not answer" : "is not running";
+	resolver_state = resolvectl_timed_out ? "did not answer" :
+	                 resolvectl_too_much ? "printed too much output" : "is not running";
 	if (status == 0) {
 		printf("  resolver: systemd-resolved; name servers that drivers set are applied\n");
 	} else {
@@ -5192,6 +5229,11 @@ static int check_dkms(char *detail, size_t size)
 	text = capture_tool((char *[]){ "dkms", "status", NULL }, &status);
 	if (capture_timed_out) {
 		snprintf(detail, size, "dkms did not answer within %d s", capture_timeout_used);
+		free(text);
+		return CHECK_WARN;
+	}
+	if (capture_too_much) {
+		snprintf(detail, size, "dkms printed too much output");
 		free(text);
 		return CHECK_WARN;
 	}
