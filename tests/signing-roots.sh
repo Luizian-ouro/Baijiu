@@ -1,7 +1,8 @@
 #!/bin/bash
 # scripts/signing-roots.py and scripts/fetch-signing-roots.sh, with fixture
 # certificates and no network: building a store and its date properties,
-# malformed lists, missing hashes and the offline warning of the fetch step.
+# malformed lists, missing hashes, the content stamp and stale-store cleanup of
+# the fetch step, and fetching the roots without addons through fetch-sources.sh.
 top=$(cd "$(dirname "$0")/.." && pwd)
 roots=$top/scripts/signing-roots.py
 fetch=$top/scripts/fetch-signing-roots.sh
@@ -39,6 +40,21 @@ check "and does so outside the LSW_NO_ADDONS guard" awk '
 	in_addons && /^fi$/ { in_addons = 0; next }
 	!in_addons && /fetch-signing-roots\.sh/ { found = 1 }
 	END { exit !found }' "$top/scripts/fetch-sources.sh"
+check "tests/win/run.sh includes the signing test by default" python3 - \
+	"$top/tests/win/run.sh" <<'EOF'
+import re, sys
+text = open(sys.argv[1], encoding='utf-8').read()
+m = re.search(r'tests=\$\{\*:-([^}]*)\}', text)
+assert m and 'signing' in m.group(1).split(), m.group(1) if m else 'no default list'
+EOF
+check "the nightly CI drivers suite includes the signing test" python3 - \
+	"$top/.github/workflows/ci.yml" <<'EOF'
+import re, sys
+text = open(sys.argv[1], encoding='utf-8').read()
+m = re.search(r'\{"name": "drivers", "tests": "([^"]*)"', text)
+assert m, 'the drivers suite is not in ci.yml'
+assert 'signing' in m.group(1).split(), m.group(1)
+EOF
 
 python3 - "$tmp" <<'EOF'
 import base64, csv, hashlib, pathlib, sys
@@ -151,31 +167,70 @@ check "the fetch step succeeds when curl cannot download" test "$rc" = 0
 check "it warns that signed programs will be untrusted" grep -qF \
 	"warning: no list of roots for signed programs, many will count as untrusted" "$tmp/err"
 check "and leaves no store behind" test ! -e "$tmp/src-offline/dl/signing-roots.sst"
+check "nor a stamp" test ! -e "$tmp/src-offline/dl/signing-roots.sst.sha256"
 check "after trying curl" test -e "$curl_mark"
+check "and leaves no temporary directory" sh -c \
+	'! find "$1" -maxdepth 1 -name ".signing-roots.*" | grep .' \
+	sh "$tmp/src-offline/dl"
 
-# A store newer than the list is kept without asking the network.
-mkdir -p "$tmp/src-fresh/dl"
-printf 'fresh store\n' > "$tmp/src-fresh/dl/signing-roots.sst"
-python3 - "$top/scripts/signing-roots.txt" "$tmp/src-fresh/dl/signing-roots.sst" <<'EOF'
+# A stale store is removed when the refresh fails, even if its mtime is newer
+# than the list: the stamp of the list no longer matches.
+mkdir -p "$tmp/src-stale/dl"
+printf 'stale store\n' > "$tmp/src-stale/dl/signing-roots.sst"
+printf 'old list hash\n' > "$tmp/src-stale/dl/signing-roots.sst.sha256"
+python3 - "$top/scripts/signing-roots.txt" "$tmp/src-stale/dl/signing-roots.sst" <<'EOF'
 import os, sys
 st = os.stat(sys.argv[1])
 os.utime(sys.argv[2], (st.st_atime, st.st_mtime + 10))
 EOF
+curl_mark_stale=$tmp/curl-called-stale
+out=$(PATH="$tmp/bin-offline:$PATH" LSW_SRC="$tmp/src-stale" \
+	LSW_TEST_CURL="$curl_mark_stale" "$fetch" 2>"$tmp/err")
+rc=$?
+check "a failed refresh still succeeds after warning" test "$rc" = 0
+check "it warns that signed programs will be untrusted" grep -qF \
+	"warning: no list of roots for signed programs, many will count as untrusted" "$tmp/err"
+check "and warns that the outdated store was removed" grep -qF \
+	"warning: removed the outdated list of roots for signed programs" "$tmp/err"
+check "and removes the stale store" test ! -e "$tmp/src-stale/dl/signing-roots.sst"
+check "and its stamp" test ! -e "$tmp/src-stale/dl/signing-roots.sst.sha256"
+check "after trying curl for the stale store" test -e "$curl_mark_stale"
+check "and leaves no temporary directory" sh -c \
+	'! find "$1" -maxdepth 1 -name ".signing-roots.*" | grep .' \
+	sh "$tmp/src-stale/dl"
+
+# A store whose stamp matches the list is kept without asking the network,
+# even when its mtime is older than the list.
+mkdir -p "$tmp/src-fresh/dl"
+printf 'fresh store\n' > "$tmp/src-fresh/dl/signing-roots.sst"
+python3 - "$top/scripts/signing-roots.txt" "$tmp/src-fresh/dl/signing-roots.sst" <<'EOF'
+import hashlib, os, sys
+with open(sys.argv[1], 'rb') as f:
+    digest = hashlib.sha256(f.read()).hexdigest()
+with open(sys.argv[2] + '.sha256', 'w', encoding='utf-8') as f:
+    f.write(digest + '\n')
+st = os.stat(sys.argv[1])
+os.utime(sys.argv[2], (st.st_atime, st.st_mtime - 10))
+EOF
+check "the fixture fresh store is older than the list" test \
+	"$tmp/src-fresh/dl/signing-roots.sst" -ot "$top/scripts/signing-roots.txt"
 curl_mark2=$tmp/curl-called-again
 out=$(PATH="$tmp/bin-offline:$PATH" LSW_SRC="$tmp/src-fresh" \
 	LSW_TEST_CURL="$curl_mark2" "$fetch" 2>"$tmp/err")
 rc=$?
-check "a fresh store needs no download" test "$rc" = 0
+check "a matching stamp needs no download" test "$rc" = 0
 check "and it is not replaced" grep -qx 'fresh store' "$tmp/src-fresh/dl/signing-roots.sst"
 check "without calling curl" test ! -e "$curl_mark2"
 check "and without a warning" test ! -s "$tmp/err"
 
 # The helper builds a store when the certificates can be downloaded, also with
-# LSW_NO_ADDONS set.
-mkdir -p "$tmp/repo/scripts" "$tmp/bin-build" "$tmp/src-build"
+# LSW_NO_ADDONS set, and replaces a stale one atomically with its stamp.
+mkdir -p "$tmp/repo/scripts" "$tmp/bin-build" "$tmp/src-build/dl"
 cp "$fetch" "$roots" "$top/scripts/versions.sh" "$tmp/repo/scripts/"
 printf '0.0.0\n' > "$tmp/repo/VERSION"
 cp "$tmp/list-ok.txt" "$tmp/repo/scripts/signing-roots.txt"
+printf 'stale store\n' > "$tmp/src-build/dl/signing-roots.sst"
+printf 'old list hash\n' > "$tmp/src-build/dl/signing-roots.sst.sha256"
 cat > "$tmp/bin-build/curl" <<'EOF'
 #!/bin/sh
 out=
@@ -194,8 +249,61 @@ out=$(PATH="$tmp/bin-build:$PATH" LSW_NO_ADDONS=1 LSW_SRC="$tmp/src-build" \
 rc=$?
 check "the fetch step builds a store from the downloaded CSVs" test "$rc" = 0
 check "even with LSW_NO_ADDONS set" test -s "$tmp/src-build/dl/signing-roots.sst"
+check "and replaces the stale store" sh -c \
+	'! grep -aq "stale store" "$1"' sh "$tmp/src-build/dl/signing-roots.sst"
+check "and stamps the hash of the list" test \
+	"$(cat "$tmp/src-build/dl/signing-roots.sst.sha256")" = \
+	"$(sha256sum "$tmp/repo/scripts/signing-roots.txt" | cut -d' ' -f1)"
+check "without leaving a temporary directory or .new file" sh -c \
+	'! find "$1" -maxdepth 1 \( -name ".signing-roots.*" -o -name "*.new" \) | grep .' \
+	sh "$tmp/src-build/dl"
 check "and reports one of one roots" sh -c \
 	'case "$1" in *": 1 of 1 roots"*) exit 0 ;; esac; exit 1' sh "$out"
+
+# A failed build after a good download also removes a stale store and stamp.
+mkdir -p "$tmp/repo-none/scripts" "$tmp/src-none/dl"
+cp "$fetch" "$roots" "$top/scripts/versions.sh" "$tmp/repo-none/scripts/"
+printf '0.0.0\n' > "$tmp/repo-none/VERSION"
+cp "$tmp/list-none.txt" "$tmp/repo-none/scripts/signing-roots.txt"
+printf 'stale store\n' > "$tmp/src-none/dl/signing-roots.sst"
+printf 'old list hash\n' > "$tmp/src-none/dl/signing-roots.sst.sha256"
+out=$(PATH="$tmp/bin-build:$PATH" LSW_SRC="$tmp/src-none" \
+	LSW_TEST_CSV="$tmp/cert.csv" "$tmp/repo-none/scripts/fetch-signing-roots.sh" 2>"$tmp/err")
+rc=$?
+check "a failed build succeeds after warning" test "$rc" = 0
+check "and removes the stale store and stamp" test \
+	! -e "$tmp/src-none/dl/signing-roots.sst" -a \
+	! -e "$tmp/src-none/dl/signing-roots.sst.sha256"
+check "and warns that signed programs will be untrusted" grep -qF \
+	"warning: no list of roots for signed programs, many will count as untrusted" "$tmp/err"
+
+# fetch-sources.sh fetches and builds the roots with LSW_NO_ADDONS=1, before it
+# gets to the sources; git fails there, so no source is fetched here.
+mkdir -p "$tmp/repo-fetched/scripts" "$tmp/bin-fetched" "$tmp/src-fetched"
+cp "$top/scripts/fetch-sources.sh" "$fetch" "$roots" "$top/scripts/versions.sh" \
+	"$tmp/repo-fetched/scripts/"
+printf '0.0.0\n' > "$tmp/repo-fetched/VERSION"
+cp "$tmp/list-ok.txt" "$tmp/repo-fetched/scripts/signing-roots.txt"
+cp "$tmp/bin-build/curl" "$tmp/bin-fetched/curl"
+cat > "$tmp/bin-fetched/git" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 755 "$tmp/bin-fetched/curl" "$tmp/bin-fetched/git"
+out=$(PATH="$tmp/bin-fetched:$PATH" LSW_NO_ADDONS=1 LSW_SRC="$tmp/src-fetched" \
+	LSW_TEST_CSV="$tmp/cert.csv" "$tmp/repo-fetched/scripts/fetch-sources.sh" 2>"$tmp/err")
+rc=$?
+check "fetch-sources.sh builds the roots with LSW_NO_ADDONS" test \
+	-s "$tmp/src-fetched/dl/signing-roots.sst"
+check "before the source fetch stops" test "$rc" != 0 -a \
+	"$(cat "$tmp/src-fetched/dl/signing-roots.sst.sha256")" = \
+	"$(sha256sum "$tmp/repo-fetched/scripts/signing-roots.txt" | cut -d' ' -f1)"
+check "and reports one of one roots" sh -c \
+	'case "$1" in *": 1 of 1 roots"*) exit 0 ;; esac; exit 1' sh "$out"
+
+check "install-user installs the store but not its stamp" sh -c '
+	grep -q "signing-roots\.sst" "$1" &&
+	! grep -q "signing-roots\.sst\.sha256" "$1"' sh "$top/scripts/install-user.sh"
 
 # The portable bundle copies the CDLA licence only when the store is there,
 # and its README says so conditionally.
