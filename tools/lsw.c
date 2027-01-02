@@ -3063,6 +3063,126 @@ static int version_in_use(const char *prefix, const char *dir)
 	return used;
 }
 
+static void save_env_value(const char *name, char **value)
+{
+	const char *v = getenv(name);
+
+	*value = v ? format("%s", v) : NULL;
+}
+
+static void restore_env_value(const char *name, char *value)
+{
+	if (value)
+		setenv(name, value, 1);
+	else
+		unsetenv(name);
+	free(value);
+}
+
+/* One wine-<version> line, as Wine prints for --version. */
+static int wine_version_line(const char *text)
+{
+	const char *p = text, *start;
+
+	if (strncmp(p, "wine-", 5))
+		return 0;
+	p += 5;
+	start = p;
+	while (*p && !isspace((unsigned char)*p))
+		p++;
+	if (p == start)
+		return 0;
+	while (*p && isspace((unsigned char)*p))
+		p++;
+	return !*p;
+}
+
+static char *smoke_output(char *text)
+{
+	char *line = trim(text), *end = line;
+
+	while (*end && *end != '\r' && *end != '\n')
+		end++;
+	*end = 0;
+	return *line ? format("printed '%s'", line) : format("printed nothing");
+}
+
+/*
+ * Check that a version tree can run its Wine before it becomes current:
+ * $dir/bin/wine --version has to print one wine-<version> line and exit 0,
+ * within the captured-tool deadline.  It runs with a scratch HOME, TMPDIR and
+ * WINEPREFIX under @prefix, so no user prefix is touched, and removes the
+ * scratch directory afterwards.  Returns NULL on success, or the reason for
+ * the failure.
+ */
+static char *smoke_version(const char *prefix, const char *dir)
+{
+	static const char *const names[] = {
+		"PATH", "HOME", "TMPDIR", "WINEPREFIX", "WINELOADER", "WINESERVER",
+		"WINEDEBUG", "WINEDLLOVERRIDES", "WINEARCH", NULL,
+	};
+	char *saved[9], *wine = format("%s/bin/wine", dir);
+	char *wineserver = format("%s/bin/wineserver", dir);
+	char *scratch = format("%s/.smoke-%u-XXXXXX", prefix, (unsigned)getpid());
+	char *reason = NULL, *out = NULL;
+	struct stat st;
+	int status = -1, timed_out, too_much, timeout_used, i;
+
+	if (stat(wine, &st) || !S_ISREG(st.st_mode) || access(wine, X_OK)) {
+		reason = format("%s/bin/wine is missing or not executable", dir);
+		goto out;
+	}
+	if (!mkdtemp(scratch)) {
+		reason = format("cannot make a scratch prefix in %s: %s", prefix, strerror(errno));
+		goto out;
+	}
+	for (i = 0; names[i]; i++)
+		save_env_value(names[i], &saved[i]);
+	setenv("PATH", format("%s/bin:/usr/local/bin:/usr/bin:/bin", dir), 1);
+	setenv("HOME", scratch, 1);
+	setenv("TMPDIR", scratch, 1);
+	setenv("WINEPREFIX", scratch, 1);
+	setenv("WINELOADER", wine, 1);
+	setenv("WINESERVER", wineserver, 1);
+	setenv("WINEDEBUG", "-all", 1);
+	unsetenv("WINEDLLOVERRIDES");
+	unsetenv("WINEARCH");
+	out = capture_tool((char *[]){ wine, "--version", NULL }, &status);
+	timed_out = capture_timed_out;
+	too_much = capture_too_much;
+	timeout_used = capture_timeout_used;
+	for (i = 0; names[i]; i++)
+		restore_env_value(names[i], saved[i]);
+	if (timed_out)
+		reason = format("%s/bin/wine --version did not answer within %d s", dir, timeout_used);
+	else if (too_much)
+		reason = format("%s/bin/wine --version printed too much output", dir);
+	else if (status != 0)
+		reason = format("%s/bin/wine --version exited with status %d", dir, status);
+	else if (!wine_version_line(out)) {
+		char *said = smoke_output(out);
+
+		reason = format("%s/bin/wine --version %s instead of wine-<version>", dir, said);
+		free(said);
+	}
+out:
+	free(out);
+	if (!access(scratch, F_OK))
+		remove_tree(scratch);
+	free(wine);
+	free(wineserver);
+	free(scratch);
+	return reason;
+}
+
+static int smoke_failed(const char *version, const char *old, char *why)
+{
+	fprintf(stderr, "bju: %s failed its smoke test: %s; %s is still the one in use\n",
+		version, why, old ? old : "nothing");
+	free(why);
+	return ENVIRONMENT;
+}
+
 /* wineboot -u in every prefix whose session is not running. */
 static void refresh_prefixes(void)
 {
@@ -3109,7 +3229,8 @@ static int update_build(const char *source, const char *version, const char *wan
 {
 	char *prefix = install_prefix(), *staging = format("%s/.staging-%u", prefix, (unsigned)getpid());
 	char *built = format("%s/%s", staging, version), *target = format("%s/%s", prefix, version);
-	char *old = installed_version(), *scripts;
+	char *old = installed_version(), *scripts, *why, *backup = NULL;
+	struct stat st;
 	char jobs[16];
 	int ret = ENVIRONMENT;
 
@@ -3140,16 +3261,59 @@ static int update_build(const char *source, const char *version, const char *wan
 		fprintf(stderr, "bju: %s was not made\n", built);
 		goto out;
 	}
+	if ((why = smoke_version(prefix, built))) {
+		ret = smoke_failed(version, old, why);
+		goto out;
+	}
 	/* from here on it is in place, and last comes what says so */
-	remove_tree(target);
+	if (!lstat(target, &st)) {
+		backup = format("%s/.previous-%s-%u", prefix, version, (unsigned)getpid());
+		if (rename(target, backup)) {
+			fprintf(stderr, "bju: cannot move %s aside: %s\n", target,
+				strerror(errno));
+			free(backup);
+			backup = NULL;
+			goto out;
+		}
+	}
 	if (rename(built, target)) {
 		fprintf(stderr, "bju: cannot move %s into place: %s\n", built, strerror(errno));
+		if (backup) {
+			if (rename(backup, target))
+				fprintf(stderr, "bju: cannot put %s back; the previous tree is at %s: %s\n",
+					target, backup, strerror(errno));
+			free(backup);
+			backup = NULL;
+		}
 		goto out;
 	}
 	if (point_current(prefix, version)) {
+		int saved = errno;
+
 		fprintf(stderr, "bju: cannot point %s/current at %s: %s\n", prefix, version,
-			strerror(errno));
+			strerror(saved));
+		/* put the previous tree and link back */
+		remove_tree(target);
+		if (backup) {
+			if (rename(backup, target))
+				fprintf(stderr, "bju: cannot put %s back; the previous tree is at %s: %s\n",
+					target, backup, strerror(errno));
+			free(backup);
+			backup = NULL;
+		}
+		if (old) {
+			if (point_current(prefix, old))
+				fprintf(stderr, "bju: cannot point %s/current back at %s\n",
+					prefix, old);
+		} else {
+			unlink(format("%s/current", prefix));
+		}
 		goto out;
+	}
+	if (backup) {
+		remove_tree(backup);
+		free(backup);
+		backup = NULL;
 	}
 	printf("%s is in use now\n", version);
 	printf("wineboot in the prefixes:\n");
@@ -3176,6 +3340,7 @@ out:
 	free(built);
 	free(target);
 	free(scripts);
+	free(backup);
 	(void)wanted;
 	return ret;
 }
@@ -3197,14 +3362,13 @@ static int update_command(int check, const char *wanted)
 	if (wanted) {
 		char *dir = format("%s/%s", prefix, wanted), *command = format("%s/bin/lsw", dir);
 		int have = !access(command, X_OK);
-
-		free(command);
 		char *version = have ? format("%s", wanted) : (pinned ? format("%s", pinned) : NULL);
 
-		free(dir);
+		free(command);
 		if (!have && (!version || strcmp(version, wanted))) {
 			fprintf(stderr, "bju: %s is not installed and the source tree is %s\n",
 				wanted, version ? version : "not there");
+			free(dir);
 			free(version);
 			free(installed);
 			free(pinned);
@@ -3213,6 +3377,19 @@ static int update_command(int check, const char *wanted)
 			return NOT_FOUND;
 		}
 		if (have) {
+			char *why = smoke_version(prefix, dir);
+
+			free(dir);
+			if (why) {
+				int ret = smoke_failed(version, installed, why);
+
+				free(version);
+				free(installed);
+				free(pinned);
+				free(source);
+				free(prefix);
+				return ret;
+			}
 			/* switching to one that is there: a rollback, or back again */
 			if (point_current(prefix, version)) {
 				fprintf(stderr, "bju: cannot point %s/current at %s\n", prefix, version);
@@ -3233,6 +3410,7 @@ static int update_command(int check, const char *wanted)
 			free(prefix);
 			return OK;
 		}
+		free(dir);
 		free(version);
 	}
 	if (!source || !pinned) {
