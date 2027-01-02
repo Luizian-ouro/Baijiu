@@ -277,7 +277,7 @@ for t in $tests; do
 		;;
 	clipboard)
 		# the formats, the owner and the sequence numbers in Windows, and the same
-		# data through Wine's X11 driver for a program of Linux
+		# data through Wine's X11 and Wayland drivers for a program of Linux
 		[ -f "$bin/clipboard64.exe" ] || { echo "SKIP clipboard"; continue; }
 		for a in 64 32; do
 			check clipboard$a 0 "0 failures" "$bin/clipboard$a.exe"
@@ -285,10 +285,19 @@ for t in $tests; do
 		if [ "$DISPLAY" ] && { command -v xclip > /dev/null || command -v xsel > /dev/null; }; then
 			for a in 64 32; do
 				TIMEOUT=${TIMEOUT:-600} check "clipboard$a through X11" 0 "0 failures" \
-					sh "$top/tests/win/clipboard-x11.sh" "$a"
+					bash "$top/tests/win/clipboard-x11.sh" "$a"
 			done
 		else
 			echo "SKIP clipboard through X11: no display or xclip/xsel"
+		fi
+		if command -v sway > /dev/null && command -v wl-copy > /dev/null &&
+		   command -v wl-paste > /dev/null; then
+			for a in 64 32; do
+				TIMEOUT=${TIMEOUT:-900} check "clipboard$a through Wayland" 0 "0 failures" \
+					bash "$top/tests/win/clipboard-wayland.sh" "$a"
+			done
+		else
+			echo "SKIP clipboard through Wayland: no sway, wl-copy or wl-paste"
 		fi
 		;;
 	notify)
