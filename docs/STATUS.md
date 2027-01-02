@@ -8,7 +8,7 @@ without a graphics card and without hardware virtualization, so:
 * **no real GPU has been tested, and only a few 3D programs, see below.**
 
 The applications of `docs/APPLICATIONS.md` were run on the machine itself, and
-the FFmpeg run had the module loaded.
+the FFmpeg runs and the HandBrake CLI encode had the module loaded.
 
 | Part | State | Tested |
 |------|-------|--------|
@@ -142,9 +142,9 @@ the FFmpeg run had the module loaded.
 
 ## Programs that have been run
 
-Two applications have a record of their own, with the commands that ran them:
-`docs/APPLICATIONS.md` has FFmpeg's FATE suite, cross-compiled for Windows, and
-HandBrake 1.12.
+Two applications have a record of their own, with the commands and measurements
+that ran them: `docs/APPLICATIONS.md` has FFmpeg's FATE suite, cross-compiled
+for Windows, and HandBrake 1.12.
 
 With the module, on Linux 7.0: 7-Zip (32-bit and 64-bit), SQLite, ripgrep, Python 3.8
 (32-bit) and 3.12, Node.js 22, Go 1.23, NuGet (.NET Framework, on Wine's Mono),
