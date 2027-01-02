@@ -58,6 +58,19 @@ if [ -z "$LSW_NO_ADDONS" ]; then
 	addon "$LIBERATION" "$LIBERATION_SHA"
 	addon "$ICONS_RAW/$ICONS" "$ICONS_SHA"
 	addon "$ICONS_RAW/LICENSE.md" "$ICONS_LICENSE_SHA" LICENSE.uno-fonts
+
+	# the roots that vouch for signed programs; nobody keeps old versions of this list,
+	# so don't give up without it
+	if [ ! "$SRC/dl/signing-roots.sst" -nt "$top/scripts/signing-roots.txt" ]; then
+		tmp=$(mktemp -d)
+		trap 'rm -rf "$tmp"' EXIT
+		(for decade in $CCADB_DECADES; do
+			curl -fsSL -o "$tmp/$decade.csv" "$CCADB?NotBeforeDecade=$decade" || exit 1
+		done) && python3 -I "$top/scripts/signing-roots.py" build "$top/scripts/signing-roots.txt" \
+			"$SRC/dl/signing-roots.sst" "$tmp"/*.csv ||
+			echo "warning: no list of roots for signed programs, many will count as untrusted" >&2
+		rm -r "$tmp"
+	fi
 fi
 
 # What a tree of ours is: the pins and the patches, and nothing else.
