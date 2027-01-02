@@ -3694,6 +3694,16 @@ static int is_ubuntu_noble(const struct system *sys)
 	return 0;
 }
 
+/* The .deb flavour this machine chooses on its own, or ART_NONE. */
+static int automatic_deb_kind(const struct system *sys)
+{
+	if (is_debian12(sys))
+		return ART_DEB;
+	if (is_ubuntu_noble(sys))
+		return ART_DEB_NOBLE;
+	return ART_NONE;
+}
+
 static char *system_label(const struct system *sys)
 {
 	const char *name = sys->name ? sys->name : "this machine";
@@ -4064,6 +4074,8 @@ static int artifact_kind(const char *path)
 {
 	size_t n = strlen(path);
 
+	if (n > 10 && !strcmp(path + n - 10, ".noble.deb"))
+		return ART_DEB_NOBLE;
 	if (n > 4 && !strcmp(path + n - 4, ".deb"))
 		return ART_DEB;
 	/* before .tar.zst, which is the end of it too */
@@ -4742,11 +4754,13 @@ static int install_command(int argc, char **argv)
 		kind = artifact_kind(from);
 	else if (sys.manager && !strcmp(sys.manager, "pacman"))
 		kind = ART_PKG;
-	else if (sys.manager && !strcmp(sys.manager, "apt-get"))
-		kind = is_debian12(&sys) ? ART_DEB :
-		       is_ubuntu_noble(&sys) ? ART_DEB_NOBLE : ART_BUNDLE;
-	else
+	else if (sys.manager && !strcmp(sys.manager, "apt-get")) {
+		kind = automatic_deb_kind(&sys);
+		if (kind == ART_NONE)
+			kind = ART_BUNDLE;
+	} else {
 		kind = ART_BUNDLE;
+	}
 
 	printf("install:  %s\n", version ? format("baijiu %s", version) :
 	       from ? "the file you gave" : "not a release");
@@ -4801,13 +4815,23 @@ static int install_command(int argc, char **argv)
 				" with %s\n", from, sys.manager ? sys.manager : "none of ours");
 		return NOT_FOUND;
 	}
-	if (from && is_deb_kind(kind) && sys.manager && !strcmp(sys.manager, "apt-get") &&
-	    !is_debian12(&sys)) {
-		char *label = system_label(&sys);
+	if (from && is_deb_kind(kind) && sys.manager && !strcmp(sys.manager, "apt-get")) {
+		int automatic = automatic_deb_kind(&sys);
 
-		fprintf(stderr, "bju: note: %s is not Debian 12; %s is installed because"
-				" --from named it\n", label, name_of(from));
-		free(label);
+		if (kind != automatic) {
+			char *label = system_label(&sys);
+
+			if (automatic == ART_NONE)
+				fprintf(stderr, "bju: note: %s is not Debian 12 (bookworm) or"
+						" Ubuntu 24.04 (noble); %s is installed because"
+						" --from named it\n", label, name_of(from));
+			else
+				fprintf(stderr, "bju: note: %s selects the %s .deb automatically;"
+						" %s is installed because --from named it\n",
+					label, automatic == ART_DEB_NOBLE ? "noble" : "bookworm",
+					name_of(from));
+			free(label);
+		}
 	} else if (!from && kind == ART_BUNDLE && sys.manager &&
 		   !strcmp(sys.manager, "apt-get")) {
 		distro_deb_refusal(&sys);

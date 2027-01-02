@@ -4,7 +4,8 @@
 # debhelper compat once and names both packages; that debian/rules splits what
 # the install scripts make into the two packages and that the maintainer
 # scripts take the version from the package rather than repeat it; and that the
-# workflow is the one the release calls, with the artifact name it expects.
+# packaging workflow is the one the release calls for both flavours, with the
+# artifacts, names and metadata the release expects.
 #
 # It needs neither dpkg nor root, so it runs anywhere; what only a build and an
 # install can say is what .github/workflows/packaging-debian.yml checks.
@@ -496,13 +497,15 @@ done
 # flavours and download each artifact by its own name, into a directory:
 # `baijiu-debs' is not either artifact this builds.
 release=$top/.github/workflows/release.yml
-release_downloads_artifact() {	# file artifact
+release_download_path() {	# file artifact
 	awk -v want="$2" '
 		function report() {
 			gsub(/"/, "", name)
 			gsub(/"/, "", path)
-			if (name == want && path != "")
+			if (!found && name == want && path != "") {
+				print path
 				found = 1
+			}
 		}
 		/^[ \t]*-[ \t]*uses:[ \t]*actions\/download-artifact@/ {
 			if (in_step)
@@ -530,10 +533,13 @@ release_downloads_artifact() {	# file artifact
 if [ -f "$release" ]; then
 	check "the release calls this workflow for bookworm and noble" test \
 		"$(grep -cE 'uses:[ \t]*\./\.github/workflows/packaging-debian\.yml[ \t]*$' "$release")" = 2
-	check "and downloads the artifact baijiu-deb, into a path" \
-		release_downloads_artifact "$release" baijiu-deb
+	deb_download=$(release_download_path "$release" baijiu-deb)
+	deb_noble_download=$(release_download_path "$release" baijiu-deb-noble)
+	check "the release downloads the artifact baijiu-deb, into a path" \
+		test -n "$deb_download"
 	check "and downloads the artifact baijiu-deb-noble, into a path" \
-		release_downloads_artifact "$release" baijiu-deb-noble
+		test -n "$deb_noble_download"
+	check "into two distinct paths" test "$deb_download" != "$deb_noble_download"
 	# Each call is a job: read its own block, because a `with:' behind a blank
 	# line and a comment is still a `with:'.  One call names no flavour and gets
 	# bookworm's default; the other asks for noble, so the bookworm packages are
@@ -590,8 +596,9 @@ if [ -f "$release" ]; then
 
 	# Run the release job's own gather, sums and verify steps against a fake
 	# incoming tree laid out as the five artifacts are: it renames the noble
-	# files, accepts exactly the fourteen payload files and writes sums that
-	# verify.  Then take the noble pair away and check the guard refuses to
+	# files, rewrites their buildinfo and changes metadata to match, accepts
+	# exactly the fourteen payload files and writes sums that verify.  Then
+	# take the noble userspace .deb away and check the guard refuses to
 	# publish a release without it.
 	release_run() {	# step name
 		awk -v want="$1" '
@@ -612,12 +619,44 @@ if [ -f "$release" ]; then
 			"$d/incoming/arch" "$d/incoming/source" "$d/incoming/portable"
 		printf 'bookworm userspace\n' > "$d/incoming/deb/baijiu_0.0.0_amd64.deb"
 		printf 'bookworm module\n' > "$d/incoming/deb/baijiu-dkms_0.0.0_amd64.deb"
-		printf 'bookworm buildinfo\n' > "$d/incoming/deb/baijiu_0.0.0_amd64.buildinfo"
+		cat > "$d/incoming/deb/baijiu_0.0.0_amd64.buildinfo" <<'EOF'
+Format: 1.0
+Source: baijiu
+Binary: baijiu, baijiu-dkms
+Architecture: amd64
+Version: 0.0.0
+Checksums-Sha256:
+ 1111111111111111111111111111111111111111111111111111111111111111 19 baijiu_0.0.0_amd64.deb
+ 2222222222222222222222222222222222222222222222222222222222222222 16 baijiu-dkms_0.0.0_amd64.deb
+EOF
 		printf 'bookworm changes\n' > "$d/incoming/deb/baijiu_0.0.0_amd64.changes"
 		printf 'noble userspace\n' > "$d/incoming/deb-noble/baijiu_0.0.0_amd64.deb"
 		printf 'noble module\n' > "$d/incoming/deb-noble/baijiu-dkms_0.0.0_amd64.deb"
-		printf 'noble buildinfo\n' > "$d/incoming/deb-noble/baijiu_0.0.0_amd64.buildinfo"
-		printf 'noble changes\n' > "$d/incoming/deb-noble/baijiu_0.0.0_amd64.changes"
+		cat > "$d/incoming/deb-noble/baijiu_0.0.0_amd64.buildinfo" <<'EOF'
+Format: 1.0
+Source: baijiu
+Binary: baijiu, baijiu-dkms
+Architecture: amd64
+Version: 0.0.0
+Checksums-Sha256:
+ 3333333333333333333333333333333333333333333333333333333333333333 15 baijiu_0.0.0_amd64.deb
+ 4444444444444444444444444444444444444444444444444444444444444444 13 baijiu-dkms_0.0.0_amd64.deb
+EOF
+		cat > "$d/incoming/deb-noble/baijiu_0.0.0_amd64.changes" <<'EOF'
+Format: 1.8
+Source: baijiu
+Binary: baijiu, baijiu-dkms
+Architecture: amd64
+Version: 0.0.0
+Checksums-Sha256:
+ 5555555555555555555555555555555555555555555555555555555555555555 15 baijiu_0.0.0_amd64.deb
+ 6666666666666666666666666666666666666666666666666666666666666666 13 baijiu-dkms_0.0.0_amd64.deb
+ 7777777777777777777777777777777777777777777777777777777777777777 16 baijiu_0.0.0_amd64.buildinfo
+Files:
+ 88888888888888888888888888888888 15 misc optional baijiu_0.0.0_amd64.deb
+ 99999999999999999999999999999999 13 misc optional baijiu-dkms_0.0.0_amd64.deb
+ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 16 misc optional baijiu_0.0.0_amd64.buildinfo
+EOF
 		printf 'arch userspace\n' > "$d/incoming/arch/baijiu-0.0.0-1-x86_64.pkg.tar.zst"
 		printf 'arch module\n' > "$d/incoming/arch/baijiu-dkms-0.0.0-1-x86_64.pkg.tar.zst"
 		printf 'source\n' > "$d/incoming/source/baijiu-0.0.0.tar.gz"
@@ -643,6 +682,26 @@ if [ -f "$release" ]; then
 	check "the bookworm .debs keep their names" test \
 		-e "$rel_gather/dist/baijiu_0.0.0_amd64.deb" -a \
 		-e "$rel_gather/dist/baijiu-dkms_0.0.0_amd64.deb"
+	check "the noble buildinfo names the renamed packages with the same digests and sizes" sh -c '
+		grep -qxF " 3333333333333333333333333333333333333333333333333333333333333333 15 baijiu_0.0.0_amd64.noble.deb" "$1" &&
+		grep -qxF " 4444444444444444444444444444444444444444444444444444444444444444 13 baijiu-dkms_0.0.0_amd64.noble.deb" "$1"
+	' sh "$rel_gather/dist/baijiu_0.0.0_amd64.noble.buildinfo"
+	check "the noble changes name the renamed packages and buildinfo with the same digests and sizes" sh -c '
+		grep -qxF " 5555555555555555555555555555555555555555555555555555555555555555 15 baijiu_0.0.0_amd64.noble.deb" "$1" &&
+		grep -qxF " 6666666666666666666666666666666666666666666666666666666666666666 13 baijiu-dkms_0.0.0_amd64.noble.deb" "$1" &&
+		grep -qxF " 7777777777777777777777777777777777777777777777777777777777777777 16 baijiu_0.0.0_amd64.noble.buildinfo" "$1" &&
+		grep -qxF " 88888888888888888888888888888888 15 misc optional baijiu_0.0.0_amd64.noble.deb" "$1" &&
+		grep -qxF " 99999999999999999999999999999999 13 misc optional baijiu-dkms_0.0.0_amd64.noble.deb" "$1" &&
+		grep -qxF " aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 16 misc optional baijiu_0.0.0_amd64.noble.buildinfo" "$1"
+	' sh "$rel_gather/dist/baijiu_0.0.0_amd64.noble.changes"
+	check "the noble metadata keeps no bookworm filenames" sh -c '
+		! grep -qE "baijiu(_0\.0\.0_amd64|-dkms_0\.0\.0_amd64)\.(deb|buildinfo|changes)" "$1" "$2"
+	' sh "$rel_gather/dist/baijiu_0.0.0_amd64.noble.buildinfo" \
+		"$rel_gather/dist/baijiu_0.0.0_amd64.noble.changes"
+	check "the bookworm metadata keeps its own filenames" sh -c '
+		grep -q "baijiu_0.0.0_amd64.deb" "$1" &&
+		! grep -q "baijiu_0.0.0_amd64.noble" "$1"
+	' sh "$rel_gather/dist/baijiu_0.0.0_amd64.buildinfo"
 	check "the release has fourteen payload files" test \
 		"$(find "$rel_gather/dist" -maxdepth 1 -type f | wc -l)" = 14
 	check "the sums step writes SHA256SUMS over them" sh -c \

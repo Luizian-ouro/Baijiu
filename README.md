@@ -135,7 +135,8 @@ bundle, the `.buildinfo` and `.changes` of each Debian build, and the `.sha256`
 of each tarball — and a `SHA256SUMS` over them.  The noble `.deb` files carry
 `.noble` before their extension in the release (`baijiu_<version>_amd64.noble.deb`
 and `baijiu-dkms_<version>_amd64.noble.deb`), because bookworm and noble build
-packages of the same name and version.
+packages of the same name and version; the `.noble.buildinfo` and `.noble.changes`
+metadata are rewritten to name the `.noble` files, with the same digests and sizes.
 `v0.1.0` was the first release, `v0.1.1` the second, and `v0.1.3` is the
 current one; `v0.1.2` and earlier carried only the bookworm `.deb` pair, while
 releases from `v0.1.3` carry both Debian pairs.  `v0.1.3` also adds `bju usb
@@ -233,10 +234,12 @@ os-release at all, Linux Mint, an unknown `ID`) falls back to the portable bundl
 and without the kernel module, with a message that the release's `.deb` files are built for
 Debian 12 and Ubuntu 24.04 only; it takes a matching `.deb` only with `--from FILE`. Anywhere
 without `pacman` or `apt-get` (dnf, rpm, no package manager at all) uses the same portable
-bundle. A `.deb` given with `--from` on a machine that is not Debian 12 is installed as named,
-with a note that the automatic choice would not have used that file; that note is for that run
-only, and a later plain `bju install` makes its own distribution's choice again (the release's
-bookworm or noble `.deb` files, or the portable bundle). Without the headers of the running
+bundle. A `.deb` given with `--from` is installed as named; when its flavour (bookworm or noble)
+differs from the one this machine would choose automatically, or the machine would otherwise
+use the portable bundle, `bju install` notes that the automatic choice would not have used that
+file. That note is for that run only, and a later plain `bju install` makes its own
+distribution's choice again (the release's bookworm or noble `.deb` files, or the portable
+bundle). Without the headers of the running
 kernel a package install installs the userspace and says which headers package would give it
 the module.
 
@@ -693,7 +696,7 @@ The tests of what the fork adds need neither root nor Wine, except where they sa
 | `tests/net/guard.sh` | `net.allow_l2`, and `bju net status` |
 | `tests/interop.sh` | `WINEPATH`, `LSWENV`, the working directory, `unix.exe` (needs Wine for half) |
 | `tests/install.sh` | two versions, `current`, `bju update --check`, broken-copy rollback, fake source-build smoke and rollback, uninstall (in the emulator) |
-| `tests/packaging/debian.sh` | the Debian packaging files and the version in them, `debian/control`, `rules` and the maintainer scripts |
+| `tests/packaging/debian.sh` | the Debian packaging files and the version in them, `debian/control`, `rules` and the maintainer scripts, the packaging workflow's bookworm and noble arms, and the release workflow's calls, assets, guard list and noble metadata rewrite |
 | `tests/packaging/arch.sh` | `packaging/arch/baijiu-dkms.install`, with a stub `dkms`, `modprobe` and a tree of kernels; the PKGBUILD itself is not run |
 
 Whole applications are not in this table: [docs/APPLICATIONS.md](docs/APPLICATIONS.md) has FFmpeg's

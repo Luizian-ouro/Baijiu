@@ -2233,9 +2233,6 @@ FAKE_CACHE=$inst/cache
 
 rm -rf "$inst/data" "$inst/home"
 mkdir -p "$inst/home"
-
-rm -rf "$inst/data" "$inst/home"
-mkdir -p "$inst/home"
 FAKE_CACHE=$inst/cache-noid
 rm -rf "$inst/cache-noid"
 install_reset
@@ -2308,7 +2305,7 @@ install_reset
 FAKE_LOAD=1
 install_run_status "a .deb named with --from on Ubuntu 24.04 is installed as given" 0 \
 	"$inst/ubuntu" --from "$inst/from/baijiu_0.1.0_amd64.deb"
-check "it notes the machine is not Debian 12" said 'note: Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) is not Debian 12'
+check "it notes the automatic choice is noble" said 'note: Ubuntu 24\.04\.1 LTS \(ubuntu 24\.04\) selects the noble \.deb automatically; baijiu_0\.1\.0_amd64\.deb is installed because --from named it'
 check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
 FAKE_LOAD=
 
@@ -2317,8 +2314,26 @@ FAKE_LOAD=1
 install_run_status "a noble .deb named with --from is checked and installed as given" 0 \
 	"$inst/ubuntu" --from "$inst/from/baijiu_0.1.0_amd64.noble.deb"
 check "the version was read from the noble file name" said '^install:  baijiu 0\.1\.0$'
+check "it prints no mismatch note for the noble .deb on Ubuntu 24.04" said_not '^bju: note:'
 check "the noble file was checked" said 'baijiu_0\.1\.0_amd64\.noble\.deb is the one in SHA256SUMS'
 check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.noble\.deb$"
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a noble .deb named with --from on Debian 12 is installed as given" 0 \
+	"$inst/deb" --from "$inst/from/baijiu_0.1.0_amd64.noble.deb"
+check "it notes the automatic choice is bookworm" said 'note: Debian GNU/Linux 12 \(bookworm\) \(debian 12\) selects the bookworm \.deb automatically; baijiu_0\.1\.0_amd64\.noble\.deb is installed because --from named it'
+check "the noble file was checked" said 'baijiu_0\.1\.0_amd64\.noble\.deb is the one in SHA256SUMS'
+check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.noble\.deb$"
+FAKE_LOAD=
+
+install_reset
+FAKE_LOAD=1
+install_run_status "a bookworm .deb named with --from on Debian 11 is installed as given" 0 \
+	"$inst/deb11" --from "$inst/from/baijiu_0.1.0_amd64.deb"
+check "it notes neither Debian 12 nor Ubuntu 24.04 is this machine" said 'note: Debian GNU/Linux 11 .* \(debian 11\) is not Debian 12 \(bookworm\) or Ubuntu 24\.04 \(noble\); baijiu_0\.1\.0_amd64\.deb is installed because --from named it'
+check "and installs the named file" ran "apt-get install $inst/from/baijiu_0\.1\.0_amd64\.deb$"
 FAKE_LOAD=
 
 install_reset
